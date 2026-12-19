@@ -4,12 +4,21 @@ Make deep Mandelbrot zoom videos on your own computer. Pick a spot in an explore
 
 ## Setup (once)
 
-1. Install Python 3 (Anaconda is fine) and [ffmpeg](https://ffmpeg.org) (Mac: `brew install ffmpeg`).
-2. In this folder:
+1. Install Python 3. Anaconda or the installer from [python.org](https://www.python.org) both work. If you use Homebrew's Python, also run `brew install python-tk`, which the explorer window needs.
+2. Install [ffmpeg](https://ffmpeg.org) (Mac: `brew install ffmpeg`). Without it, videos come out as a folder of PNG frames instead of an MP4.
+3. Get the code and install the Python packages:
 
 ```
+git clone https://github.com/entre-guillemets/mandelzoom.git
+cd mandelzoom
 pip install -r requirements.txt
 ```
+
+If the repository is private, sign in to GitHub on that computer before cloning: `brew install gh`, then `gh auth login`.
+
+To get later changes, run `git pull` in the `mandelzoom` folder.
+
+Saved spots (`location.txt`) and rendered images and videos stay on the computer that made them. They are not in the repository, so copy `location.txt` across by hand if you want to reuse a spot.
 
 ## Explore
 
