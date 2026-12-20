@@ -35,6 +35,8 @@ Colours are mixed so the in-between shades stay bright instead of turning grey. 
 
 **Continuing a video:** **Videos > Continue a video...** makes a new video that starts exactly on the last frame of one you pick, and keeps zooming into the same spot (*How deep* sets how much further it goes). It keeps that video's Quality, so the two can be joined. Pick a different *Colours* scheme first to have the new video blend into it as it starts moving; any *Then colours* follow after. This works for videos made with this version or later, and not for videos that end on a mini Mandelbrot. **Videos > Join videos...** glues videos together in date order (pick several while holding ⌘) without re-encoding, so it takes seconds and loses no quality. The join keeps each video's short pause on its last frame.
 
+**Updates:** choose **Mandelzoom > Check for updates...** (the menu next to the Apple menu). If there's a newer version, the app downloads it, swaps it in and opens again, with no Terminal and no "can't be opened" warnings. It also checks quietly when it opens and says so in the status line when a new version is out. Updating needs Mandelzoom to be in a folder it can change, such as Applications in the home folder (**Home > Applications**). If it's somewhere it can't change, the new version goes into Home > Applications instead and the app says so. Versions before 1.1 don't have the update option, so version 1.1 has to be copied over by hand once.
+
 ## Setup for the Python version (once)
 
 1. Install Python 3. Anaconda or the installer from [python.org](https://www.python.org) both work. If you use Homebrew's Python, also run `brew install python-tk`, which the explorer window needs.
@@ -122,9 +124,17 @@ On a Mac with an Apple chip, in this folder:
 ./build_app.sh
 ```
 
-It needs a Python built for Apple chips. By default it uses Anaconda's (`~/anaconda3/bin/python3`); point it at another with `PYTHON=/path/to/python3 ./build_app.sh`. The script makes its own environment in `.build-venv`, renders the icon, and writes `dist/Mandelzoom.app` (about 225 MB). Rebuild after changing `mandelzoom.py`.
+It also writes `dist/Mandelzoom.zip`. It needs a Python built for Apple chips. By default it uses Anaconda's (`~/anaconda3/bin/python3`); point it at another with `PYTHON=/path/to/python3 ./build_app.sh`. The script makes its own environment in `.build-venv`, renders the icon, and writes `dist/Mandelzoom.app` (about 225 MB). Rebuild after changing `mandelzoom.py`.
 
 ## Tips
 
 - Presets and spots saved with `v` that snap to a spiral target never run out of detail. A plain saved view may go flat if you zoom much deeper.
 - The first run is slower while numba compiles.
+
+## Publishing an update
+
+1. Bump `APP_VERSION` near the top of `mandelzoom.py` (for example `1.1` to `1.2`).
+2. Run `./build_app.sh`, then commit and push.
+3. Run `./release.sh "What's new"`. This needs the GitHub CLI, signed in once with `brew install gh` then `gh auth login`. Or, on github.com, open the repository's **Releases**, choose **Draft a new release**, make a tag like `v1.2`, attach `dist/Mandelzoom.zip` and publish.
+
+Copies of the app pick it up with **Check for updates**.

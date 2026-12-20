@@ -36,6 +36,8 @@ from mpmath import mp, mpf, mpc
 from numba import njit, prange
 
 FROZEN = getattr(sys, "frozen", False)   # True inside the packaged Mandelzoom.app
+APP_VERSION = "1.1"      # bump for each release (build_app.sh copies it into the app)
+REPO = "entre-guillemets/mandelzoom"
 BASE_SPAN = 2.8          # vertical span of the view at zoom 1
 BAILOUT2 = 65536.0       # |z|^2 bailout (R=256) -> smooth colouring
 
@@ -363,6 +365,87 @@ def friendly_path(path):
 def self_command():
     """The command that runs this program again (used to render a video in its own process)."""
     return [sys.executable] if FROZEN else [sys.executable, os.path.abspath(__file__)]
+
+
+# --------------------------------------------------------------------------
+# Updates: the app checks GitHub Releases for a newer Mandelzoom.zip and swaps itself out.
+# Downloads go through curl, which (unlike a browser or AirDrop) doesn't mark files as
+# "downloaded from the internet", so macOS opens the new version without complaint.
+# --------------------------------------------------------------------------
+def _version_tuple(v):
+    return tuple(int(x) for x in v.lstrip("vV").split(".") if x.isdigit())
+
+
+def latest_release():
+    """(version, zip url, notes) of the newest release on GitHub, or None if it can't be read."""
+    r = subprocess.run(["/usr/bin/curl", "-fsSL", "--max-time", "20",
+                        "-H", "Accept: application/vnd.github+json",
+                        os.environ.get("MANDELZOOM_RELEASES_API",       # (for testing the updater)
+                                       f"https://api.github.com/repos/{REPO}/releases/latest")],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    try:
+        rel = json.loads(r.stdout)
+        url = next(a["browser_download_url"] for a in rel.get("assets", [])
+                   if a["name"].endswith(".zip"))
+        return rel["tag_name"].lstrip("vV"), url, (rel.get("body") or "").strip()
+    except (ValueError, KeyError, StopIteration):
+        return None
+
+
+def app_bundle():
+    """Path of the running Mandelzoom.app (only meaningful when FROZEN)."""
+    return os.path.abspath(os.path.join(os.path.dirname(sys.executable), "..", ".."))
+
+
+def download_update(url):
+    """Download and unpack the new app next to the settings. Returns the new .app's path."""
+    work = os.path.join(APP_SUPPORT, "Update")
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(work)
+    zip_path = os.path.join(work, "Mandelzoom.zip")
+    r = subprocess.run(["/usr/bin/curl", "-fsSL", "--max-time", "1800", "-o", zip_path, url],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError("download failed: " + r.stderr.strip())
+    r = subprocess.run(["/usr/bin/ditto", "-x", "-k", zip_path, work], capture_output=True, text=True)
+    new = os.path.join(work, "Mandelzoom.app")
+    if r.returncode != 0 or not os.path.exists(os.path.join(new, "Contents", "MacOS", "Mandelzoom")):
+        raise RuntimeError("the download wasn't a working Mandelzoom")
+    if subprocess.run(["/usr/bin/codesign", "--verify", "--deep", new], capture_output=True).returncode:
+        raise RuntimeError("the downloaded app is damaged")
+    os.remove(zip_path)
+    return new
+
+
+def install_update(new):
+    """Put the new app where this one is (or in the user's own Applications folder if that place
+    can't be written to). Returns its path; the caller quits and the new one opens."""
+    current = app_bundle()
+    target = current
+    if not os.access(os.path.dirname(current), os.W_OK):
+        target = os.path.join(os.path.expanduser("~"), "Applications", "Mandelzoom.app")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+    old = os.path.join(APP_SUPPORT, "Update", "previous.app")
+    if os.path.exists(target):
+        os.rename(target, old)           # a running app can be moved; it keeps working until it quits
+    try:
+        os.rename(new, target)
+    except OSError:
+        if os.path.exists(old):
+            os.rename(old, target)       # put the old one back
+        raise
+    return target
+
+
+def relaunch_when_closed(app):
+    """Once this process has quit, open the new app and delete the old copy."""
+    old = os.path.join(APP_SUPPORT, "Update", "previous.app")
+    script = (f'while kill -0 {os.getpid()} 2>/dev/null; do sleep 0.3; done; '
+              f'rm -rf "$OLD"; /usr/bin/open "$APP"')
+    subprocess.Popen(["/bin/sh", "-c", script], env=dict(os.environ, OLD=old, APP=app),
+                     start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def open_ffmpeg(path, w, h, fps, crf):
@@ -1183,6 +1266,11 @@ def cmd_explore(args):
         st["title"] = ""
 
     menubar = tk.Menu(root)
+    appm = tk.Menu(menubar, name="apple", tearoff=0)     # the "Mandelzoom" menu next to the Apple
+    appm.add_command(label="Check for updates...", command=lambda: check_updates(True))
+    appm.add_command(label=f"Version {APP_VERSION}", state="disabled")
+    appm.add_separator()
+    menubar.add_cascade(menu=appm)
     pm = tk.Menu(menubar, tearoff=0)
     for i, pr in sorted(PRESETS.items()):
         pm.add_command(label=f"{i}   {pr['name']}", command=lambda i=i: goto_preset(i))
@@ -1655,6 +1743,84 @@ def cmd_explore(args):
             pass
         root.after(200, poll_video)
 
+    update = {"busy": False}
+
+    def check_updates(manual):
+        """manual: from the menu (always answer); otherwise a quiet check at start-up that only
+        speaks up when there is a new version."""
+        if update["busy"]:
+            return
+        if not FROZEN:
+            if manual:
+                say("Updates are for the Mandelzoom app. For the Python version, run git pull.")
+            return
+        update["busy"] = True
+        if manual:
+            say("Checking for updates...")
+
+        def work():
+            rel = latest_release()
+            root.after(0, lambda: checked(rel))
+
+        threading.Thread(target=work, daemon=True).start()
+
+        def checked(rel):
+            update["busy"] = False
+            if rel is None:
+                if manual:
+                    say("Couldn't check for updates. Is the Mac connected to the internet?")
+                return
+            version, url, notes = rel
+            if _version_tuple(version) <= _version_tuple(APP_VERSION):
+                if manual:
+                    say(f"Mandelzoom is up to date (version {APP_VERSION}).")
+                return
+            if not manual:
+                if job["proc"] is None and not unfinished_jobs():
+                    say(f"Version {version} of Mandelzoom is out: Mandelzoom > Check for updates.")
+                return
+            if job["proc"] is not None:
+                say(f"Version {version} is out. Update once this video is finished.")
+                return
+            text = f"Version {version} is available (you have {APP_VERSION})."
+            if notes:
+                text += "\n\n" + (notes if len(notes) < 600 else notes[:600] + "...")
+            text += "\n\nUpdate now? Mandelzoom will close and open again."
+            if messagebox.askyesno("Mandelzoom", text, parent=root):
+                start_update(version, url)
+
+    def start_update(version, url):
+        update["busy"] = True
+        make_btn.state(["disabled"])
+        say(f"Downloading version {version}... (about 90 MB)")
+
+        def work():
+            try:
+                new = download_update(url)
+                result = ("ok", install_update(new))
+            except Exception as e:              # report any failure instead of dying quietly
+                result = ("error", str(e))
+            root.after(0, lambda: installed(*result))
+
+        threading.Thread(target=work, daemon=True).start()
+
+        def installed(status, detail):
+            update["busy"] = False
+            make_btn.state(["!disabled"])
+            if status != "ok":
+                print("update failed:", detail)
+                say("The update didn't work, so nothing was changed. Try again later.")
+                return
+            moved = os.path.dirname(detail) != os.path.dirname(app_bundle())
+            if moved:
+                messagebox.showinfo(
+                    "Mandelzoom", "The new version was put in your own Applications folder "
+                                  "(Home > Applications), because this one is in a folder Mandelzoom "
+                                  "can't change. Use that one from now on: drag it to the Dock, and "
+                                  "remove the old one.", parent=root)
+            relaunch_when_closed(detail)
+            root.destroy()
+
     def quit_app():
         if job["proc"] is not None:
             if not messagebox.askyesno(
@@ -1843,6 +2009,7 @@ def cmd_explore(args):
     root.after(60, tick)
     root.after(200, poll_video)
     root.after(300, offer_unfinished)
+    root.after(4000, lambda: check_updates(False))
     canvas.focus_set()
     root.mainloop()
 

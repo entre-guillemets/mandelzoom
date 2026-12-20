@@ -49,11 +49,14 @@ PLIST=dist/Mandelzoom.app/Contents/Info.plist
 /usr/libexec/PlistBuddy -c "Add :LSApplicationCategoryType string public.app-category.education" "$PLIST"
 /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Mandelzoom" "$PLIST" 2>/dev/null \
     || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string Mandelzoom" "$PLIST"
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.0" "$PLIST" 2>/dev/null \
-    || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 1.0" "$PLIST"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 1.0" "$PLIST" 2>/dev/null \
-    || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string 1.0" "$PLIST"
+VERSION=$(sed -n 's/^APP_VERSION = "\(.*\)".*/\1/p' mandelzoom.py)
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$PLIST" 2>/dev/null \
+    || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $VERSION" "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$PLIST" 2>/dev/null \
+    || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $VERSION" "$PLIST"
 codesign --force --deep --sign - dist/Mandelzoom.app
+rm -f dist/Mandelzoom.zip
+ditto -c -k --keepParent dist/Mandelzoom.app dist/Mandelzoom.zip    # what a release publishes
 
 echo
-echo "Built dist/Mandelzoom.app"
+echo "Built dist/Mandelzoom.app (version $VERSION) and dist/Mandelzoom.zip"
