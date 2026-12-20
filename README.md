@@ -18,9 +18,22 @@ The first launch takes a few extra seconds ("Getting ready...") while the render
 
 Next to **Make video** the panel shows the video's length and how big the file can get (detailed spots come out near that size, smooth ones much smaller). Making a video needs about twice that much free space on the Mac for a while, and **Make video** says so instead of starting if there isn't enough.
 
-**Saving to iCloud Drive (or anywhere else):** choose **Spot > Choose where videos go...** and pick a folder, for example one in iCloud Drive. The app remembers it. To free space on the Mac, turn on **Optimize Mac Storage** (System Settings > your name > iCloud > iCloud Drive); macOS then keeps uploaded videos in iCloud only and downloads them again when opened. Unfinished videos are always kept on the Mac until they're done.
+**Saving to iCloud Drive (or anywhere else):** choose **Videos > Choose where videos go...** and pick a folder, for example one in iCloud Drive. The app remembers it. To free space on the Mac, turn on **Optimize Mac Storage** (System Settings > your name > iCloud > iCloud Drive); macOS then keeps uploaded videos in iCloud only and downloads them again when opened. Unfinished videos are always kept on the Mac until they're done.
 
 Long videos keep rendering when the screen is locked or turned off: the app keeps the Mac awake until the video is finished. If a render is interrupted anyway (closing a laptop lid, a power cut, quitting the app), the app offers **Resume** the next time it opens and carries on from the last finished 10-second chunk. **Throw it away** deletes the unfinished video instead.
+
+**Spiral or mini Mandelbrot:** *Zoom into* chooses how the video ends. *Spiral* dives into an endless spiral that never runs out of detail. *Mini Mandelbrot* looks near your spot for a tiny copy of the whole set, at about the depth chosen in *How deep*, and ends with it filling the screen. The shapes change in stages on the way down. Finding one takes up to a minute or two before the video starts, and the last part of the video renders more slowly, because the edges of a mini Mandelbrot need many more iterations.
+
+**Changing colours along the way:** the video starts with the *Colours* scheme. *Then colours* → → picks up to three more, and the video blends into each in turn, spread evenly through the zoom. For example *fire → ocean → bio* goes red, then blue, then green. Leave a box on *No change* to skip it. *Blend* sets how each change happens:
+
+- *Fade:* the whole picture changes evenly.
+- *Ripple:* the new colours flow along the fractal's bands, from the outer ones in towards the set.
+- *Radial out:* the new colours spread from the middle of the screen.
+- *Radial in:* the new colours close in from the edges.
+
+Colours are mixed so the in-between shades stay bright instead of turning grey. A blend takes 5 seconds and adds almost nothing to the render time.
+
+**Continuing a video:** **Videos > Continue a video...** makes a new video that starts exactly on the last frame of one you pick, and keeps zooming into the same spot (*How deep* sets how much further it goes). It keeps that video's Quality, so the two can be joined. Pick a different *Colours* scheme first to have the new video blend into it as it starts moving; any *Then colours* follow after. This works for videos made with this version or later, and not for videos that end on a mini Mandelbrot. **Videos > Join videos...** glues videos together in date order (pick several while holding ⌘) without re-encoding, so it takes seconds and loses no quality. The join keeps each video's short pause on its last frame.
 
 ## Setup for the Python version (once)
 
@@ -84,6 +97,20 @@ python mandelzoom.py video --preset 3 --end-zoom 1e12 --speed 8 --width 640 --he
 ```
 
 Useful options: `--speed` (zoom multiplier per second), `--fps`, `--width`, `--height`, `--ssaa` (1-3, smoother but slower), `--palette`, `--cycle`, `--interior`, `--hold`. Run `python mandelzoom.py video -h` for all of them.
+
+End on a mini Mandelbrot near the spot, at about the given depth:
+
+```
+python mandelzoom.py video --preset 1 --minibrot --end-zoom 1e50 --out mini.mp4
+```
+
+Change colours partway (`@half` is the middle of the zoom, or give a time in seconds; repeat `--then` for several changes):
+
+```
+python mandelzoom.py video --preset 1 --end-zoom 1e30 --palette classic --then fire@half --blend-style ripple --out blend.mp4
+```
+
+`--blend-style` is `fade`, `ripple`, `radial-out` or `radial-in`, and `--blend-time` sets how many seconds a change takes (default 5).
 
 High quality 1080p takes hours; 720p with `--ssaa 2` is a good middle ground.
 

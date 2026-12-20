@@ -81,9 +81,17 @@ def reference_orbit(re, im, max_iter, digits, ctx=mp):
 # --------------------------------------------------------------------------
 # numba's on-disk cache needs the .py source file, which the packaged app doesn't have
 @njit(parallel=True, cache=not FROZEN, nogil=True)
-def render_mu(w, h, scale, Zr, Zi, max_iter, bail2):
+def render_mu(w, h, scale, Zr, Zi, max_iter, bail2, interior=False):
+    """Smooth escape count for each pixel, -1 inside the set.
+    interior=True also stops early on points that are clearly inside the set (their orbit has
+    settled into an attracting loop) instead of running them to max_iter: much faster when a
+    lot of the picture is black (mini Mandelbrots), a little slower otherwise. "Settled" is
+    judged against how much z changes from one pixel to the next (wr, wi: dz/dc times the pixel
+    size), so points just outside a mini Mandelbrot, which shadow its loop for a long time
+    before escaping, are not mistaken for inside."""
     out = np.full((h, w), -1.0)
     nref = Zr.shape[0]
+    tol2 = 1e-8                                   # (1/10000 of the pixel-to-pixel change)^2
     for y in prange(h):
         for x in range(w):
             dcr = (x - w * 0.5 + 0.5) * scale
@@ -91,9 +99,25 @@ def render_mu(w, h, scale, Zr, Zi, max_iter, bail2):
             dzr = 0.0
             dzi = 0.0
             idx = 0
+            wr = 0.0
+            wi = 0.0
+            # z remembered at iterations 8, 16, 32, ..., kept as reference + delta: a point
+            # shadowing the reference differs from it by far less than a float can resolve in z
+            savZr = 1e300
+            savZi = 1e300
+            savdr = 0.0
+            savdi = 0.0
+            check = 8
+            dm = 1.0                              # |dz/dz| since then: below 1 = attracting loop
             for it in range(max_iter):
                 zr = Zr[idx]
                 zi = Zi[idx]
+                if interior:
+                    pr = zr + dzr
+                    pi = zi + dzi
+                    nwr = 2.0 * (pr * wr - pi * wi) + scale
+                    wi = 2.0 * (pr * wi + pi * wr)
+                    wr = nwr
                 ndr = 2.0 * (zr * dzr - zi * dzi) + dzr * dzr - dzi * dzi + dcr
                 ndi = 2.0 * (zr * dzi + zi * dzr) + 2.0 * dzr * dzi + dci
                 dzr = ndr
@@ -105,6 +129,23 @@ def render_mu(w, h, scale, Zr, Zi, max_iter, bail2):
                 if f2 > bail2:
                     out[y, x] = (it + 2.0) - math.log2(math.log2(f2) * 0.5)
                     break
+                if interior:
+                    dm *= 4.0 * f2
+                    if dm > 1e100:
+                        dm = 1e100
+                    elif dm < 1e-100:
+                        dm = 1e-100
+                    ddr = (Zr[idx] - savZr) + (dzr - savdr)
+                    ddi = (Zi[idx] - savZi) + (dzi - savdi)
+                    if dm < 1e-4 and ddr * ddr + ddi * ddi < tol2 * (wr * wr + wi * wi):
+                        break                     # inside: stays -1
+                    if it == check:
+                        savZr = Zr[idx]
+                        savZi = Zi[idx]
+                        savdr = dzr
+                        savdi = dzi
+                        dm = 1.0
+                        check *= 2
                 if f2 < dzr * dzr + dzi * dzi or idx >= nref - 1:
                     dzr = fr
                     dzi = fi
@@ -151,15 +192,79 @@ def colorize(mu, pal, cycle, offset, interior=(0, 0, 0)):
     return c
 
 
-def render_frame(args, Zr, Zi, zoom, frame_time, pal):
+BLEND_STYLES = ("fade", "ripple", "radial-out", "radial-in")
+
+
+def _to_oklab(rgb):
+    """sRGB 0-255 -> Oklab. Colours are mixed in Oklab so a blend between two palettes stays
+    bright instead of going through muddy grey."""
+    c = rgb / 255.0
+    c = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    lms = c @ np.array([[0.4122214708, 0.2119034982, 0.0883024619],
+                        [0.5363325363, 0.6806995451, 0.2817188376],
+                        [0.0514459929, 0.1073969566, 0.6299787005]], dtype=np.float32)
+    lms = np.cbrt(lms)
+    return lms @ np.array([[0.2104542553, 1.9779984951, 0.0259040371],
+                           [0.7936177850, -2.4285922050, 0.7827717662],
+                           [-0.0040720468, 0.4505937099, -0.8086757660]], dtype=np.float32)
+
+
+def _from_oklab(lab):
+    lms = lab @ np.array([[1.0, 1.0, 1.0],
+                          [0.3963377774, -0.1055613458, -0.0894841775],
+                          [0.2158037573, -0.0638541728, -1.2914855480]], dtype=np.float32)
+    lms = lms ** 3
+    c = lms @ np.array([[4.0767416621, -1.2684380046, -0.0041960863],
+                        [-3.3077115913, 2.6097574011, -0.7034186147],
+                        [0.2309699292, -0.3413193965, 1.7076147010]], dtype=np.float32)
+    c = np.clip(c, 0.0, 1.0)
+    c = np.where(c <= 0.0031308, c * 12.92, 1.055 * c ** (1 / 2.4) - 0.055)
+    return c * 255.0
+
+
+def blend_weights(mu, u, style):
+    """How far each pixel is through a palette change (0 = old palette, 1 = new) when the
+    change as a whole is a fraction u done.
+    fade: everywhere at once. ripple: follows the fractal's bands, from the outer ones (points
+    that escape quickly) in to the ones hugging the set. radial-out / radial-in: a circle growing
+    from the middle of the screen / closing in from the edges."""
+    u = min(max(u, 0.0), 1.0)
+    if style == "fade":
+        return np.float32(u * u * (3 - 2 * u))
+    h, w = mu.shape
+    if style == "ripple":
+        out = mu > 0
+        r = np.ones((h, w), dtype=np.float32)
+        if out.any():
+            lm = np.log(mu[out] + 1.0)
+            lo, hi = np.percentile(lm, (2, 98))
+            r[out] = np.clip((lm - lo) / max(hi - lo, 1e-9), 0.0, 1.0)
+    else:
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        r = np.hypot(xx - w / 2, yy - h / 2) / math.hypot(w / 2, h / 2)
+        if style == "radial-in":
+            r = 1.0 - r
+    soft = 0.3
+    k = np.clip((u * (1 + soft) - r) / soft, 0.0, 1.0)
+    return (k * k * (3 - 2 * k))[..., None]
+
+
+def render_frame(args, Zr, Zi, zoom, frame_time, pal, blend=None):
+    """blend: None, or (new_palette, u, style) while the colours change."""
     s = args.ssaa
     w, h = args.width * s, args.height * s
     scale = BASE_SPAN / (h * zoom)
     decades = math.log10(max(zoom, 1.0))
     iters = int(args.iters_base + args.iters_per_decade * decades)
     iters = min(iters, args.max_iters)
-    mu = render_mu(w, h, scale, Zr, Zi, iters, BAILOUT2)
-    rgb = colorize(mu, pal, args.cycle, args.drift * frame_time, hex_to_rgb(args.interior))
+    mu = render_mu(w, h, scale, Zr, Zi, iters, BAILOUT2, getattr(args, "interior_check", False))
+    interior = hex_to_rgb(args.interior)
+    rgb = colorize(mu, pal, args.cycle, args.drift * frame_time, interior)
+    if blend is not None:
+        pal2, u, style = blend
+        rgb2 = colorize(mu, pal2, args.cycle, args.drift * frame_time, interior)
+        wgt = blend_weights(mu, u, style)
+        rgb = _from_oklab(_to_oklab(rgb) * (1 - wgt) + _to_oklab(rgb2) * wgt).astype(np.float32)
     if s > 1:
         rgb = rgb.reshape(args.height, s, args.width, s, 3).mean(axis=(1, 3))
     return np.clip(rgb, 0, 255).astype(np.uint8), iters
@@ -330,9 +435,13 @@ def cmd_video(args):
     target_file = os.path.join(args.parts, "target.txt") if args.parts else None
     if args.parts:
         os.makedirs(args.parts, exist_ok=True)
-    if target_file and os.path.exists(target_file):
+    period = None
+    resuming = bool(target_file and os.path.exists(target_file))
+    if resuming:
         t = read_location(target_file)           # resuming: reuse the target chosen the first time
         args.re, args.im = t["--re"], t["--im"]
+        if "period" in t:                        # a mini Mandelbrot sets its own depth
+            period, z1 = int(t["period"]), float(t["end-zoom"])
         print("resuming with the saved target")
     elif args.snap:
         emit("status", "Finding a spiral to zoom into...")
@@ -347,10 +456,26 @@ def cmd_video(args):
             emit("note", f"Couldn't find a spiral at your spot, so this one zooms into the "
                          f"{pr['name']}.")
             print(f"no endless-spiral target nearby; using preset {pr['name']}")
+    if args.minibrot and not resuming:
+        emit("status", "Looking for a mini Mandelbrot...")
+        mb = find_minibrot(args.re, args.im, z1, time_limit=90)
+        if mb:
+            args.re, args.im, z1, period = mb["re"], mb["im"], mb["end_zoom"], mb["period"]
+            print(f"mini Mandelbrot: period {period}, end zoom {z1:.2e}")
+        else:
+            emit("note", "Couldn't find a mini Mandelbrot near there, so this video spirals instead.")
+            print("no mini Mandelbrot found; zooming into the spiral instead")
     if target_file and not os.path.exists(target_file):
-        write_location(target_file, args.re, args.im, z0)
+        write_location(target_file, args.re, args.im, z0, z1 if period else None, period)
     if z1 <= z0:
         sys.exit(f"end-zoom ({z1:.2e}) must be deeper than start-zoom ({z0:.2e})")
+    iters_per_decade = args.iters_per_decade
+    if period:
+        # the mini Mandelbrot only shows its shape (instead of a black blob) with ~40x its period
+        # in iterations; ramp up to that over the zoom. Most of it is black inside, which the
+        # interior check skips quickly.
+        args.iters_per_decade = max(args.iters_per_decade, 40 * period / math.log10(z1))
+        args.interior_check = True
     D = math.log(z1 / z0)
     L, total = make_schedule(D, math.log(args.speed), args.ease_in, args.ease_out, args.hold)
     nframes = int(total * args.fps) + 1
@@ -365,7 +490,33 @@ def cmd_video(args):
         print("note: the reference orbit is short (target is far from the set's boundary?). It still "
               "renders correctly, but `refine` can give you a better target.")
 
+    # colour changes: --then NAME@SECONDS (or NAME@half, centred on the middle of the zoom)
     pal = build_palette(args.palette, args.colors)
+    changes = []
+    for spec in args.then or []:
+        name, _, when = spec.partition("@")
+        if name not in PALETTES:
+            sys.exit(f"--then: unknown palette {name!r}")
+        if when in ("", "half") or when.endswith("%"):     # a point in the zoom: centre the blend on it
+            frac = 0.5 if when in ("", "half") else float(when[:-1]) / 100
+            at = (total - args.hold) * frac - args.blend_time / 2
+        else:
+            at = float(when)
+        changes.append((max(at, 0.0), build_palette(name, None), name))
+    changes.sort(key=lambda c: c[0])
+
+    def colours_at(t):
+        """(palette, blend or None, key): key is the same for frames with identical colouring."""
+        cur = pal
+        for k, (at, p2, _) in enumerate(changes):
+            if t < at:
+                return cur, None, (k, 0.0)
+            if t < at + args.blend_time:
+                u = (t - at) / args.blend_time
+                return cur, (p2, u, args.blend_style), (k, u)
+            cur = p2
+        return cur, None, (len(changes), 0.0)
+
     use_ffmpeg = args.out.lower().endswith(".mp4") and ffmpeg_exe()
     if args.parts and not use_ffmpeg:
         sys.exit("--parts needs ffmpeg and an .mp4 --out")
@@ -396,7 +547,7 @@ def cmd_video(args):
     costs = [cost(i) for i in range(nframes)]
     cost_left = sum(costs[i] for k in todo for i in range(*segments[k]))
     cost_done = 0.0
-    last = {"zoom": None, "rgb": None}
+    last = {"zoom": None, "rgb": None, "key": None}
     start = time.time()
     rendered = 0
     for k in todo:
@@ -409,11 +560,12 @@ def cmd_video(args):
         for i in range(a, b):
             t = i / args.fps
             zoom = z0 * math.exp(L(t))
-            if zoom == last["zoom"] and not args.drift:    # the hold at the end: same picture again
-                rgb = last["rgb"]
+            p_now, blend, key = colours_at(t)
+            if zoom == last["zoom"] and key == last["key"] and not args.drift:
+                rgb = last["rgb"]                          # the hold at the end: same picture again
             else:
-                rgb, used = render_frame(args, Zr, Zi, zoom, t, pal)
-                last.update(zoom=zoom, rgb=rgb)
+                rgb, used = render_frame(args, Zr, Zi, zoom, t, p_now, blend)
+                last.update(zoom=zoom, rgb=rgb, key=key)
             if ff:
                 ff.stdin.write(rgb.tobytes())
             else:
@@ -454,6 +606,18 @@ def cmd_video(args):
     elif not use_ffmpeg:
         print(f"assemble with:\n  ffmpeg -r {args.fps} -i {args.out}/frame_%06d.png "
               f"-c:v libx264 -crf {args.crf} -pix_fmt yuv420p zoom.mp4")
+    if args.record:
+        # where the video ended, so the app can make another video that carries on from it
+        os.makedirs(os.path.dirname(args.record) or ".", exist_ok=True)
+        with open(args.record, "w") as fh:
+            json.dump({"video": args.out, "re": args.re, "im": args.im, "start_zoom": z0, "end_zoom": z1,
+                       "kind": "minibrot" if period else "spiral", "period": period,
+                       "width": args.width, "height": args.height, "ssaa": args.ssaa, "fps": args.fps,
+                       "crf": args.crf, "speed": args.speed,
+                       "palette": changes[-1][2] if changes else args.palette,
+                       "colors": None if changes else args.colors, "cycle": args.cycle,
+                       "interior": args.interior, "iters_base": args.iters_base,
+                       "iters_per_decade": iters_per_decade, "max_iters": args.max_iters}, fh, indent=1)
     print("done:", args.out)
 
 
@@ -585,11 +749,136 @@ def snap_target(re, im, half, time_limit=30.0):
     return None
 
 
-def write_location(path, re, im, zoom, end_zoom=None):
+def _box_period(c, R, max_period, deadline):
+    """Lowest period of a minibrot whose nucleus is (roughly) inside the square of half-width R
+    around c: the first iteration at which the square's corners, iterated, wind around 0."""
+    cs = [c + mpc(R, R), c + mpc(-R, R), c + mpc(-R, -R), c + mpc(R, -R)]
+    zs = [mpc(0)] * 4
+    for n in range(1, max_period + 1):
+        zs = [z * z + cc for z, cc in zip(zs, cs)]
+        pts = [complex(z) for z in zs]
+        if max(abs(p) for p in pts) > 1e8 or (n % 256 == 0 and time.time() > deadline):
+            return None
+        cross = 0
+        for i in range(4):
+            a, b = pts[i], pts[(i + 1) % 4]
+            if (a.imag > 0) != (b.imag > 0) and \
+                    a.real - a.imag * (b.real - a.real) / (b.imag - a.imag) > 0:
+                cross += 1
+        if cross % 2:
+            return n
+    return None
+
+
+def _atom_periods(c, max_iter, deadline):
+    """Periods at which the orbit of c comes closer to 0 than ever before: c lies in the 'atom
+    domain' of a minibrot of each such period, so they are good guesses for nearby minibrots.
+    (Backup for _box_period, which fails where the corners of its square escape first.)"""
+    z, best, out = mpc(0), None, []
+    for n in range(1, max_iter + 1):
+        z = z * z + c
+        a = abs(complex(z))
+        if a > 2 or (n % 256 == 0 and time.time() > deadline):
+            break
+        if best is None or a < best:
+            best = a
+            out.append(n)
+    return out
+
+
+def _nucleus(c0, p, R, deadline, max_steps=80):
+    """Newton's method for the centre of the period-p minibrot near c0 (current mp precision)."""
+    c = c0
+    tol = mpf(10) ** (-(mp.dps - 10))
+    for _ in range(max_steps):
+        z, dz = mpc(0), mpc(0)
+        for _ in range(p):
+            dz = 2 * z * dz + 1
+            z = z * z + c
+        if dz == 0 or time.time() > deadline:
+            return None
+        step = z / dz
+        c -= step
+        if abs(c - c0) > 8 * R:
+            return None
+        if abs(step) < tol:
+            return c
+    return None
+
+
+def _minibrot_size(c, p):
+    """Size (and rotation) of the period-p minibrot with nucleus c, relative to the whole set."""
+    z, l, b = mpc(0), mpc(1), mpc(1)
+    for _ in range(1, p):
+        z = z * z + c
+        l = 2 * z * l
+        b = b + 1 / l
+    return 1 / (b * l * l)
+
+
+MINIBROT_FILL = 0.95     # end zoom = this / minibrot size: the mini Mandelbrot fills ~60% of the height
+
+
+def find_minibrot(re, im, end_zoom, time_limit=90.0):
+    """A mini Mandelbrot near (re, im) (an endless-spiral point works best) whose own size calls
+    for an end zoom close to end_zoom. Returns dict(re, im, end_zoom, period), where (re, im) is
+    the middle of the mini Mandelbrot (so it ends up centred), or None.
+    Near a spiral point, the biggest minibrot within distance R has a size of about R^2, so the
+    search tries box sizes around sqrt(1/end_zoom) until one gives about the right depth."""
+    t0 = time.time()
+    deadline = t0 + time_limit
+    decades = math.log10(end_zoom)
+    mp.dps = min(340, int(decades * 1.1) + 40)
+    c = mpc(mpf(re), mpf(im))
+    best = [None]
+    good_enough = max(1.0, 0.06 * decades)
+
+    def consider(n, p):
+        """Score the minibrot with nucleus n; True once one is close enough to the wanted depth."""
+        size = _minibrot_size(n, p)
+        z_end = MINIBROT_FILL / float(abs(size))
+        err = abs(math.log10(z_end) - decades)
+        if z_end < 1e285 and (best[0] is None or err < best[0][0]):
+            centre = n + size * mpc(-0.75, 0)
+            d = min(330, int(math.log10(z_end)) + 40)
+            best[0] = (err, {"re": mp.nstr(centre.real, d), "im": mp.nstr(centre.imag, d),
+                             "end_zoom": z_end, "period": p})
+        return best[0] is not None and best[0][0] < good_enough
+
+    e0 = (decades + math.log10(MINIBROT_FILL)) / 2
+    steps = (0, 0.25, -0.25, 0.5, -0.5, 0.8, -0.8, 1.2, -1.2, 1.7, -1.7, 2.3, -2.3, 3, -3)
+    for de in steps:
+        if time.time() > deadline:
+            break
+        R = mpf(10) ** (-(e0 + de))
+        p = _box_period(c, R, 200000, deadline)
+        n = p and _nucleus(c, p, R, deadline)
+        if n and consider(n, p):
+            return best[0][1]
+    # backup: points around the spiral, and the minibrots whose atom domains they sit in
+    for de in steps[:7]:
+        R = mpf(10) ** (-(e0 + de))
+        for k in range(12):
+            if time.time() > deadline:
+                break
+            a = 2 * math.pi * k / 12
+            pt = c + mpc(R * math.cos(a), R * math.sin(a))
+            for p in reversed(_atom_periods(pt, 200000, deadline)[-4:]):
+                n = _nucleus(pt, p, R, deadline)
+                if n and consider(n, p):
+                    return best[0][1]
+    if best[0] and best[0][0] < max(3.0, 0.3 * decades):
+        return best[0][1]
+    return None
+
+
+def write_location(path, re, im, zoom, end_zoom=None, period=None):
     with open(path, "w") as fh:
         fh.write(f"--re {re}\n--im {im}\nzoom {zoom:.6e}\n")
         if end_zoom:
-            fh.write(f"end-zoom {end_zoom:.3e}\n")
+            fh.write(f"end-zoom {end_zoom:.6e}\n")
+        if period:
+            fh.write(f"period {period}\n")
 
 
 def read_location(path):
@@ -597,7 +886,7 @@ def read_location(path):
     out = {}
     for line in open(path):
         parts = line.split()
-        if len(parts) == 2 and parts[0] in ("--re", "--im", "zoom", "end-zoom"):
+        if len(parts) == 2 and parts[0] in ("--re", "--im", "zoom", "end-zoom", "period"):
             out[parts[0]] = parts[1]
     if "--re" not in out or "--im" not in out:
         sys.exit(f"{path} does not contain --re and --im lines")
@@ -783,7 +1072,7 @@ def cmd_explore(args):
 
     root = tk.Tk()
     root.title("mandelzoom explorer")
-    root.geometry(f"{args.width}x{args.height + 90}")
+    root.geometry(f"{args.width}x{args.height + 125}")
     panel = ttk.Frame(root, padding=(10, 6))
     panel.pack(side="bottom", fill="x")          # packed first so the canvas never squeezes it out
     canvas = tk.Canvas(root, highlightthickness=0, bg="black")
@@ -818,7 +1107,7 @@ def cmd_explore(args):
                     break
                 w, h = int(wi / f), int(hi / f)
                 t = time.perf_counter()
-                mu = render_mu(w, h, BASE_SPAN / (h * zoom), Zr, Zi, iters, BAILOUT2)
+                mu = render_mu(w, h, BASE_SPAN / (h * zoom), Zr, Zi, iters, BAILOUT2, True)
                 if f == 1:
                     fine_s = time.perf_counter() - t
                 results.put((gen, mu, f))
@@ -901,10 +1190,14 @@ def cmd_explore(args):
     am = tk.Menu(menubar, tearoff=0)
     am.add_command(label="Save this spot for the video   (v)", command=save_for_video)
     am.add_command(label="Reset view   (r)", command=lambda: (view.__init__(zoom=1.0), request(0.5)))
-    am.add_separator()
-    am.add_command(label="Open my videos folder", command=lambda: subprocess.run(["open", video_dir()]))
-    am.add_command(label="Choose where videos go...", command=lambda: choose_video_dir())
     menubar.add_cascade(label="Spot", menu=am)
+    vm = tk.Menu(menubar, tearoff=0)
+    vm.add_command(label="Continue a video...", command=lambda: continue_video())
+    vm.add_command(label="Join videos...", command=lambda: join_videos())
+    vm.add_separator()
+    vm.add_command(label="Open my videos folder", command=lambda: subprocess.run(["open", video_dir()]))
+    vm.add_command(label="Choose where videos go...", command=lambda: choose_video_dir())
+    menubar.add_cascade(label="Videos", menu=vm)
     root.config(menu=menubar)
 
     # ---- video panel (make a video without the command line) ------------------
@@ -917,7 +1210,12 @@ def cmd_explore(args):
     pv = {"pal": tk.StringVar(value=names[st["pal"]]), "depth": tk.StringVar(value="Deep"),
           "speed": tk.StringVar(value="Normal"), "quality": tk.StringVar(value="Good"),
           "status": tk.StringVar(value="Zoom in on a spot you like (or pick a Preset), then press Make video."),
-          "length": tk.StringVar(), "progress": tk.DoubleVar(value=0.0)}
+          "length": tk.StringVar(), "progress": tk.DoubleVar(value=0.0),
+          "kind": tk.StringVar(value="Spiral"), "then1": tk.StringVar(value="No change"),
+          "then2": tk.StringVar(value="No change"), "then3": tk.StringVar(value="No change"),
+          "style": tk.StringVar(value="Fade")}
+    KINDS = ("Spiral", "Mini Mandelbrot")
+    STYLES = {"Fade": "fade", "Ripple": "ripple", "Radial out": "radial-out", "Radial in": "radial-in"}
     job = {"proc": None, "info": None, "out": None, "q": queue.Queue(), "tail": [],
            "cancelled": False, "stopping": False, "note": ""}
 
@@ -956,20 +1254,33 @@ def cmd_explore(args):
                                  math.log(SPEEDS[pv["speed"].get()]), 3.0, 6.0, 3.0)
         return total
 
+    def then_args(start):
+        """--then/--blend-style for the colour sequence chosen in the panel: after the starting
+        scheme, up to three more, spread evenly through the zoom (two changes: at 1/3 and 2/3)."""
+        seq = []
+        for key in ("then1", "then2", "then3"):
+            name = pv[key].get()
+            if name != "No change" and name != (seq[-1] if seq else start):
+                seq.append(name)
+        out = []
+        for k, name in enumerate(seq):
+            out += ["--then", f"{name}@{100 * (k + 1) / (len(seq) + 1):.1f}%"]
+        return out + (["--blend-style", STYLES[pv["style"].get()]] if seq else [])
+
     # Highest bitrates measured (Mbit/s, very detailed spots); smooth spots come out 5-6x smaller,
     # so sizes shown are an upper limit.
     MBPS = {"Quick": 12, "Good": 30, "Great (slow)": 60}
 
-    def video_bytes():
-        return video_seconds() * MBPS[pv["quality"].get()] * 1e6 / 8
+    def video_bytes(quality=None):
+        return video_seconds() * MBPS[quality or pv["quality"].get()] * 1e6 / 8
 
     def size_text(b):
         return f"{b / 1e9:.1f} GB" if b >= 1e9 else f"{max(b / 1e6, 1):.0f} MB"
 
-    def space_needed():
+    def space_needed(quality=None):
         """Disk space on this Mac while the video is made: the chunks, plus the joined video if it
         lands on this Mac too (iCloud Drive files are stored here until uploaded)."""
-        b = video_bytes()
+        b = video_bytes(quality)
         try:
             same_disk = os.stat(APP_SUPPORT if os.path.isdir(APP_SUPPORT) else os.path.expanduser("~")
                                 ).st_dev == os.stat(video_dir()).st_dev
@@ -980,7 +1291,8 @@ def cmd_explore(args):
     def update_length(*_):
         s = video_seconds()
         length = f"{s / 60:.0f} min" if s >= 90 else f"{s:.0f} s"
-        pv["length"].set(f"{length}, up to {size_text(video_bytes())}")
+        about = "about " if pv["kind"].get() == "Mini Mandelbrot" else ""
+        pv["length"].set(f"{about}{length}, up to {size_text(video_bytes())}")
 
     def on_choice(_e=None):
         st["pal"] = names.index(pv["pal"].get())
@@ -996,6 +1308,17 @@ def cmd_explore(args):
                                       ("Quality", "quality", list(QUALITY), 11)):
         ttk.Label(row1, text=label).pack(side="left", padx=(0, 4))
         cb = ttk.Combobox(row1, textvariable=pv[key], values=values, state="readonly", width=width)
+        cb.pack(side="left", padx=(0, 10))
+        cb.bind("<<ComboboxSelected>>", on_choice)
+    row1b = ttk.Frame(panel)
+    row1b.pack(fill="x", pady=(6, 0))
+    for label, key, values, width in (("Zoom into", "kind", list(KINDS), 14),
+                                      ("Then colours", "then1", ["No change"] + names, 9),
+                                      ("\u2192", "then2", ["No change"] + names, 9),
+                                      ("\u2192", "then3", ["No change"] + names, 9),
+                                      ("Blend", "style", list(STYLES), 9)):
+        ttk.Label(row1b, text=label).pack(side="left", padx=(0, 4))
+        cb = ttk.Combobox(row1b, textvariable=pv[key], values=values, state="readonly", width=width)
         cb.pack(side="left", padx=(0, 10))
         cb.bind("<<ComboboxSelected>>", on_choice)
     make_btn = ttk.Button(row1, text="Make video", style="Big.TButton", width=13)
@@ -1027,6 +1350,7 @@ def cmd_explore(args):
     # isn't busy uploading chunks that get deleted minutes later. (Older versions kept them in
     # Movies/Mandelzoom/.unfinished, which is still checked.)
     unfinished_dir = os.path.join(APP_SUPPORT, "Unfinished videos")
+    saved_spots_dir = os.path.join(APP_SUPPORT, "Saved spots")      # where finished videos ended
     old_unfinished = os.path.join(DEFAULT_VIDEO_DIR, ".unfinished")
 
     def unfinished_jobs():
@@ -1073,26 +1397,155 @@ def cmd_explore(args):
         else:
             re, im, half = view.report()
             loc_zoom, snap, auto_note = view.zoom, ["--snap", f"{half:.3e}"], ""
-        name = time.strftime("Mandelzoom %Y-%m-%d at %H.%M.%S")
-        parts = os.path.join(unfinished_dir, name)
-        os.makedirs(parts, exist_ok=True)
-        start_loc = os.path.join(parts, "start.txt")
+        name, parts, start_loc, out = new_job_paths()
         write_location(start_loc, re, im, loc_zoom)
         w, h, ssaa = QUALITY[pv["quality"].get()]
-        out = os.path.join(video_dir(), name + ".mp4")
         vargs = [
             "video", "--loc", start_loc, *snap, "--start-zoom", "1",
             "--end-zoom", repr(DEPTHS[pv["depth"].get()]), "--speed", str(SPEEDS[pv["speed"].get()]),
             "--width", str(w), "--height", str(h), "--ssaa", str(ssaa), "--palette", names[st["pal"]],
             "--cycle", str(args.cycle), "--interior", args.interior,
             "--iters-base", str(args.iters_base), "--iters-per-decade", str(args.iters_per_decade),
-            "--max-iters", str(args.max_iters), "--out", out, "--parts", parts, "--progress-lines"]
+            "--max-iters", str(args.max_iters), *then_args(names[st["pal"]]),
+            "--out", out, "--parts", parts, "--record", record_path(name), "--progress-lines"]
+        if pv["kind"].get() == "Mini Mandelbrot":
+            vargs.append("--minibrot")
         if args.colors and names[st["pal"]] == args.palette:
             vargs += ["--colors", args.colors]
-        info = {"args": vargs, "out": out, "parts": parts, "note": auto_note}
+        start_job(vargs, out, parts, auto_note)
+
+    def new_job_paths():
+        name = time.strftime("Mandelzoom %Y-%m-%d at %H.%M.%S")
+        parts = os.path.join(unfinished_dir, name)
+        os.makedirs(parts, exist_ok=True)
+        return name, parts, os.path.join(parts, "start.txt"), os.path.join(video_dir(), name + ".mp4")
+
+    def start_job(vargs, out, parts, note, first_status=None):
+        info = {"args": vargs, "out": out, "parts": parts, "note": note}
         with open(os.path.join(parts, "job.json"), "w") as fh:
             json.dump(info, fh)
-        run_job(info, auto_note or "Starting...")
+        run_job(info, first_status or note or "Starting...")
+
+    # ---- carrying on from a finished video, and joining videos -----------------
+    def record_path(name):
+        """Where a finished video's end point is kept (so it can be continued)."""
+        return os.path.join(saved_spots_dir, name + ".json")
+
+    def load_record(video):
+        try:
+            with open(record_path(os.path.splitext(os.path.basename(video))[0])) as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return None
+
+    def continue_video():
+        from tkinter import filedialog
+        if job["proc"] is not None:
+            say("Wait for this video to finish first.")
+            return
+        video = filedialog.askopenfilename(parent=root, initialdir=video_dir(),
+                                           title="Pick the video to carry on from",
+                                           filetypes=[("Videos", "*.mp4")])
+        canvas.focus_set()
+        if not video:
+            return
+        rec = load_record(video)
+        if rec is None:
+            say("Mandelzoom doesn't know where that video ended (only videos made from now on can "
+                "be continued).")
+            return
+        if rec["kind"] == "minibrot":
+            say("That video ends on a mini Mandelbrot. Going deeper would only go into its black "
+                "middle, so it can't be continued.")
+            return
+        z0 = rec["end_zoom"]
+        z1 = min(z0 * DEPTHS[pv["depth"].get()], 1e280)
+        if z1 < z0 * 1e4:
+            say("That video is already as deep as Mandelzoom can go.")
+            return
+        quality = next((q for q, v in QUALITY.items() if v == (rec["width"], rec["height"], rec["ssaa"])),
+                       None)
+        free, need = shutil.disk_usage(os.path.expanduser("~")).free, space_needed(quality)
+        if free < need:
+            say(f"Not enough free space: this needs up to {size_text(need)} while it's made, and the Mac "
+                f"has {size_text(free)} free.")
+            return
+        name, parts, start_loc, out = new_job_paths()
+        write_location(start_loc, rec["re"], rec["im"], z0)
+        # the new video starts on the old one's last frame: same spot, size and colours; if a
+        # different colour scheme is picked now, it blends into it as the zoom starts moving
+        chosen = names[st["pal"]]
+        colours = ["--palette", rec["palette"]] + (["--colors", rec["colors"]] if rec.get("colors") else [])
+        if chosen != rec["palette"]:
+            colours += ["--then", f"{chosen}@0", "--blend-style", STYLES[pv["style"].get()]]
+        colours += then_args(chosen)
+        vargs = [
+            "video", "--loc", start_loc, "--start-zoom", repr(z0), "--end-zoom", repr(z1),
+            "--speed", str(SPEEDS[pv["speed"].get()]), "--width", str(rec["width"]),
+            "--height", str(rec["height"]), "--ssaa", str(rec["ssaa"]), "--fps", str(rec["fps"]),
+            "--crf", str(rec["crf"]), *colours, "--cycle", str(rec["cycle"]),
+            "--interior", rec["interior"], "--iters-base", str(rec["iters_base"]),
+            "--iters-per-decade", str(rec["iters_per_decade"]), "--max-iters", str(rec["max_iters"]),
+            "--out", out, "--parts", parts, "--record", record_path(name), "--progress-lines"]
+        old = os.path.splitext(os.path.basename(video))[0]
+        note = f"This carries on from \"{old}\". Use Videos > Join videos to put them together."
+        start_job(vargs, out, parts, note, f"Carrying on from \"{old}\"...")
+
+    join = {"busy": False}
+
+    def video_size(path):
+        """(width, height) of a video, read from ffmpeg's description of it."""
+        import re as regex
+        r = subprocess.run([ffmpeg_exe(), "-hide_banner", "-i", path], capture_output=True, text=True)
+        m = regex.search(r"Video:.*?(\d{2,5})x(\d{2,5})", r.stderr)
+        return (int(m.group(1)), int(m.group(2))) if m else None
+
+    def join_videos():
+        from tkinter import filedialog
+        if join["busy"]:
+            return
+        picked = filedialog.askopenfilenames(parent=root, initialdir=video_dir(),
+                                             title="Pick the videos to join (hold \u2318 to pick several)",
+                                             filetypes=[("Videos", "*.mp4")])
+        canvas.focus_set()
+        videos = sorted(picked, key=os.path.basename)    # names start with the date: oldest first
+        if len(videos) < 2:
+            if videos:
+                say("Pick two or more videos to join (hold \u2318 and click each one).")
+            return
+        sizes = {video_size(v) for v in videos}
+        if len(sizes) != 1 or None in sizes:
+            say("Those videos were made at different Quality settings, so they can't be joined.")
+            return
+        out = os.path.join(video_dir(), time.strftime("Mandelzoom joined %Y-%m-%d at %H.%M.%S.mp4"))
+        lst = os.path.join(APP_SUPPORT, "join-list.txt")
+        with open(lst, "w") as fh:
+            for v in videos:
+                fh.write("file '" + v.replace("'", "'\\''") + "'\n")
+        join["busy"] = True
+        say(f"Joining {len(videos)} videos...")
+
+        def work():
+            r = subprocess.run([ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
+                                "-i", lst, "-c", "copy", "-movflags", "+faststart", out],
+                               capture_output=True, text=True)
+            try:
+                os.remove(lst)
+            except OSError:
+                pass
+            root.after(0, lambda: joined(r.returncode == 0, r.stderr))
+
+        def joined(ok, err):
+            join["busy"] = False
+            if ok:
+                say(f"Joined! The video is in {friendly_path(os.path.dirname(out))}.")
+                if job["proc"] is None:
+                    show_action("Watch video", lambda: subprocess.run(["open", out]))
+            else:
+                print("join failed:", err)
+                say("Those videos couldn't be joined.")
+
+        threading.Thread(target=work, daemon=True).start()
 
     def run_job(info, first_status):
         proc = subprocess.Popen(self_command() + info["args"], stdout=subprocess.PIPE,
@@ -1437,6 +1890,16 @@ def main():
     p.add_argument("--out", default="zoom.mp4")
     p.add_argument("--snap", default=None, metavar="RADIUS",
                    help="first snap the target to an endless-spiral point within RADIUS")
+    p.add_argument("--minibrot", action="store_true",
+                   help="end on a mini Mandelbrot near the target (found near --end-zoom, which it "
+                        "then sets) instead of spiralling forever")
+    p.add_argument("--then", action="append", metavar="PALETTE@SECONDS",
+                   help="change colours to PALETTE starting at SECONDS (or centred on a point in "
+                        "the zoom: @half, @25%%); give it several times for a sequence")
+    p.add_argument("--blend-style", default="fade", choices=BLEND_STYLES,
+                   help="how the colours change: everywhere at once, along the bands, or a circle")
+    p.add_argument("--blend-time", type=float, default=5.0, help="seconds a colour change takes")
+    p.add_argument("--record", help=argparse.SUPPRESS)
     p.add_argument("--progress-lines", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--parts", default=None, metavar="DIR",
                    help="render in 10-second chunks in DIR; re-running the same command resumes "
