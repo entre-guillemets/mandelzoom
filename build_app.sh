@@ -42,7 +42,17 @@ iconutil -c icns build/icon.iconset -o build/Mandelzoom.icns
 
 # Videos take hours: stop macOS from throttling the app (App Nap) when its window is hidden
 # or the screen is locked. Editing Info.plist breaks the signature, so sign again (ad hoc).
-/usr/libexec/PlistBuddy -c "Add :LSAppNapIsDisabled bool true" dist/Mandelzoom.app/Contents/Info.plist
+PLIST=dist/Mandelzoom.app/Contents/Info.plist
+/usr/libexec/PlistBuddy -c "Add :LSAppNapIsDisabled bool true" "$PLIST"
+# Standard app details (category, version, display name) so macOS features such as Screen Time
+# can identify and list the app like any other.
+/usr/libexec/PlistBuddy -c "Add :LSApplicationCategoryType string public.app-category.education" "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Mandelzoom" "$PLIST" 2>/dev/null \
+    || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string Mandelzoom" "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.0" "$PLIST" 2>/dev/null \
+    || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 1.0" "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 1.0" "$PLIST" 2>/dev/null \
+    || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string 1.0" "$PLIST"
 codesign --force --deep --sign - dist/Mandelzoom.app
 
 echo
