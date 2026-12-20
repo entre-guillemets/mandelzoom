@@ -2,3 +2,4 @@ numpy
 numba
 mpmath
 pillow
+imageio-ffmpeg

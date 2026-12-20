@@ -22,8 +22,10 @@ For long overnight renders use a folder instead of .mp4 (--out frames): it saves
 can be re-run to resume where it stopped. FCP/ffmpeg can assemble the frames afterwards.
 """
 import argparse
+import json
 import math
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -33,6 +35,7 @@ import numpy as np
 from mpmath import mp, mpf, mpc
 from numba import njit, prange
 
+FROZEN = getattr(sys, "frozen", False)   # True inside the packaged Mandelzoom.app
 BASE_SPAN = 2.8          # vertical span of the view at zoom 1
 BAILOUT2 = 65536.0       # |z|^2 bailout (R=256) -> smooth colouring
 
@@ -76,7 +79,8 @@ def reference_orbit(re, im, max_iter, digits, ctx=mp):
 # --------------------------------------------------------------------------
 # Perturbation kernel with rebasing
 # --------------------------------------------------------------------------
-@njit(parallel=True, cache=True, nogil=True)
+# numba's on-disk cache needs the .py source file, which the packaged app doesn't have
+@njit(parallel=True, cache=not FROZEN, nogil=True)
 def render_mu(w, h, scale, Zr, Zi, max_iter, bail2):
     out = np.full((h, w), -1.0)
     nref = Zr.shape[0]
@@ -191,10 +195,39 @@ def make_schedule(D, rate, ease_in, ease_out, hold):
 # --------------------------------------------------------------------------
 # Output
 # --------------------------------------------------------------------------
+def ffmpeg_exe():
+    """ffmpeg on the PATH, else the copy bundled with the imageio-ffmpeg package (used by the app)."""
+    found = None if FROZEN else shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return shutil.which("ffmpeg")
+
+
+def work_dir():
+    """Where the explorer writes location.txt and PNGs: the current folder, or ~/Movies/Mandelzoom
+    in the app (an app started from Finder runs in /, which it can't write to)."""
+    return video_dir() if FROZEN else os.getcwd()
+
+
+def video_dir():
+    d = os.path.join(os.path.expanduser("~"), "Movies", "Mandelzoom")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def self_command():
+    """The command that runs this program again (used to render a video in its own process)."""
+    return [sys.executable] if FROZEN else [sys.executable, os.path.abspath(__file__)]
+
+
 def open_ffmpeg(path, w, h, fps, crf):
-    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+    cmd = [ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{w}x{h}", "-r", str(fps), "-i", "-", "-c:v", "libx264",
-           "-preset", "medium", "-crf", str(crf), "-pix_fmt", "yuv420p", path]
+           "-preset", "slow", "-crf", str(crf), "-pix_fmt", "yuv420p", path]
     return subprocess.Popen(cmd, stdin=subprocess.PIPE)
 
 
@@ -225,18 +258,70 @@ def cmd_still(args):
     print("saved", args.out)
 
 
+class _QuietStream:
+    """Wraps stdout so a render keeps going if whoever reads its output (the app) goes away."""
+
+    def __init__(self, stream):
+        self.stream = stream
+
+    def write(self, text):
+        try:
+            self.stream.write(text)
+        except (OSError, ValueError):
+            pass
+        return len(text)
+
+    def flush(self):
+        try:
+            self.stream.flush()
+        except (OSError, ValueError):
+            pass
+
+
 def cmd_video(args):
+    if args.progress_lines:
+        sys.stdout = _QuietStream(sys.stdout)
+
+    def emit(kind, text):                 # machine-readable lines for the explorer's video panel
+        if args.progress_lines:
+            print(f"@{kind} {text}", flush=True)
+
     loc = resolve_location(args)
     z0 = float(args.start_zoom or loc.get("zoom") or "1")
     z1 = float(args.end_zoom or loc.get("end-zoom") or "1e100")
     if z1 > 1e290:
         sys.exit("end-zoom above ~1e290 underflows float64; use a smaller value")
+    target_file = os.path.join(args.parts, "target.txt") if args.parts else None
+    if args.parts:
+        os.makedirs(args.parts, exist_ok=True)
+    if target_file and os.path.exists(target_file):
+        t = read_location(target_file)           # resuming: reuse the target chosen the first time
+        args.re, args.im = t["--re"], t["--im"]
+        print("resuming with the saved target")
+    elif args.snap:
+        emit("status", "Finding a spiral to zoom into...")
+        res = snap_target(args.re, args.im, args.snap, time_limit=40)
+        if res:
+            args.re, args.im = res["re"], res["im"]
+            print(f"snapped to an endless-spiral target {res['dist']:.2e} away")
+        else:
+            # zooming at an arbitrary point usually ends in a black blob, so use a preset instead
+            pr = PRESETS[random.choice(sorted(PRESETS))]
+            args.re, args.im = pr["re"], pr["im"]
+            emit("note", f"Couldn't find a spiral at your spot, so this one zooms into the "
+                         f"{pr['name']}.")
+            print(f"no endless-spiral target nearby; using preset {pr['name']}")
+    if target_file and not os.path.exists(target_file):
+        write_location(target_file, args.re, args.im, z0)
+    if z1 <= z0:
+        sys.exit(f"end-zoom ({z1:.2e}) must be deeper than start-zoom ({z0:.2e})")
     D = math.log(z1 / z0)
     L, total = make_schedule(D, math.log(args.speed), args.ease_in, args.ease_out, args.hold)
     nframes = int(total * args.fps) + 1
     max_it = min(int(args.iters_base + args.iters_per_decade * math.log10(z1)), args.max_iters)
 
     print(f"{nframes} frames = {total:.1f}s at {args.fps}fps, zoom {z0:g} -> {z1:.2e}")
+    emit("status", "Getting ready...")
     t0 = time.time()
     Zr, Zi = reference_orbit(args.re, args.im, max_it, digits_for(z1))
     print(f"reference orbit: {len(Zr)} points (max iters {max_it}) in {time.time() - t0:.1f}s")
@@ -245,33 +330,92 @@ def cmd_video(args):
               "renders correctly, but `refine` can give you a better target.")
 
     pal = build_palette(args.palette, args.colors)
-    use_ffmpeg = args.out.lower().endswith(".mp4") and shutil.which("ffmpeg")
-    if use_ffmpeg:
-        ff = open_ffmpeg(args.out, args.width, args.height, args.fps, args.crf)
-    else:
+    use_ffmpeg = args.out.lower().endswith(".mp4") and ffmpeg_exe()
+    if args.parts and not use_ffmpeg:
+        sys.exit("--parts needs ffmpeg and an .mp4 --out")
+
+    # --parts: render in chunks of SEG frames, each its own finished .mp4, so an interrupted render
+    # (sleep, power cut, quit) resumes at the last whole chunk; they are joined at the end.
+    SEG = args.fps * 10
+    segments = [(a, min(a + SEG, nframes)) for a in range(0, nframes, SEG)] if args.parts \
+        else [(0, nframes)]
+
+    def seg_path(k):
+        return os.path.join(args.parts, f"seg_{k:05d}.mp4")
+
+    todo = [k for k in range(len(segments)) if not (args.parts and os.path.exists(seg_path(k)))]
+    to_render = sum(segments[k][1] - segments[k][0] for k in todo)
+    done_before = nframes - to_render
+    if done_before:
+        print(f"{done_before} frames already rendered, {to_render} to go")
+
+    if not use_ffmpeg:
         os.makedirs(args.out, exist_ok=True)
         print(f"writing PNG frames to {args.out}/ (no ffmpeg or non-.mp4 output)")
 
+    def cost(i):         # deeper frames take more iterations, so they are slower
+        zoom = z0 * math.exp(L(i / args.fps))
+        return min(args.iters_base + args.iters_per_decade * math.log10(max(zoom, 1.0)), args.max_iters)
+
+    costs = [cost(i) for i in range(nframes)]
+    cost_left = sum(costs[i] for k in todo for i in range(*segments[k]))
+    cost_done = 0.0
+    last = {"zoom": None, "rgb": None}
     start = time.time()
-    for i in range(nframes):
-        t = i / args.fps
-        zoom = z0 * math.exp(L(t))
-        rgb, used = render_frame(args, Zr, Zi, zoom, t, pal)
+    rendered = 0
+    for k in todo:
+        a, b = segments[k]
+        ff = None
         if use_ffmpeg:
-            ff.stdin.write(rgb.tobytes())
-        else:
-            p = os.path.join(args.out, f"frame_{i:06d}.png")
-            if not os.path.exists(p):
-                save_png(rgb, p)
-        el = time.time() - start
-        eta = el / (i + 1) * (nframes - i - 1)
-        print(f"\rframe {i + 1}/{nframes} zoom {zoom:.2e} iters {used} ETA {eta / 60:.1f} min   ",
-              end="", flush=True)
+            dest = seg_path(k) if args.parts else args.out
+            tmp = dest[:-4] + ".partial.mp4" if args.parts else dest
+            ff = open_ffmpeg(tmp, args.width, args.height, args.fps, args.crf)
+        for i in range(a, b):
+            t = i / args.fps
+            zoom = z0 * math.exp(L(t))
+            if zoom == last["zoom"] and not args.drift:    # the hold at the end: same picture again
+                rgb = last["rgb"]
+            else:
+                rgb, used = render_frame(args, Zr, Zi, zoom, t, pal)
+                last.update(zoom=zoom, rgb=rgb)
+            if ff:
+                ff.stdin.write(rgb.tobytes())
+            else:
+                p = os.path.join(args.out, f"frame_{i:06d}.png")
+                if not os.path.exists(p):
+                    save_png(rgb, p)
+            rendered += 1
+            if rendered == 1:            # the first frame includes one-off start-up work: don't time it
+                start, cost_left = time.time(), cost_left - costs[i]
+                eta = 0.0
+            else:
+                cost_done += costs[i]
+                eta = (time.time() - start) / cost_done * (cost_left - cost_done)
+            if args.progress_lines:
+                emit("progress", f"{done_before + rendered} {nframes} {eta:.0f}")
+            else:
+                print(f"\rframe {i + 1}/{nframes} zoom {zoom:.2e} iters {used} ETA {eta / 60:.1f} min   ",
+                      end="", flush=True)
+        if ff:
+            ff.stdin.close()
+            if ff.wait() != 0:
+                sys.exit("ffmpeg failed to write the video")
+            if args.parts:
+                os.replace(tmp, seg_path(k))     # only whole chunks get the final name
     print()
-    if use_ffmpeg:
-        ff.stdin.close()
-        ff.wait()
-    else:
+
+    if args.parts:
+        emit("status", "Putting the video together...")
+        lst = os.path.join(args.parts, "segments.txt")
+        with open(lst, "w") as fh:
+            for k in range(len(segments)):
+                fh.write(f"file '{os.path.basename(seg_path(k))}'\n")
+        r = subprocess.run([ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
+                            "-i", lst, "-c", "copy", "-movflags", "+faststart", args.out])
+        if r.returncode != 0:
+            sys.exit("ffmpeg failed to join the video chunks")
+        shutil.rmtree(args.parts, ignore_errors=True)
+    elif not use_ffmpeg:
         print(f"assemble with:\n  ffmpeg -r {args.fps} -i {args.out}/frame_%06d.png "
               f"-c:v libx264 -crf {args.crf} -pix_fmt yuv420p zoom.mp4")
     print("done:", args.out)
@@ -359,6 +503,49 @@ def find_target(re, im, radius, digits=320, max_period=3000, kind="misiurewicz",
         mp.dps = digits
         return {"re": mp.nstr(c.real, digits - 15), "im": mp.nstr(c.imag, digits - 15),
                 "k": k, "p": p, "lam": lam, "dist": float(abs(c - c0))}
+    return None
+
+
+def snap_target(re, im, half, time_limit=30.0):
+    """find_target, but also works when (re, im) is inside the set (a black blob), where
+    find_target always fails: it then tries boundary points around the centre, nearest first.
+    `half` is the half-height of the view. Returns find_target's dict (dist measured from
+    (re, im)) or None."""
+    t0 = time.time()
+    res = find_target(re, im, half, 320, 3000, time_limit=min(15.0, time_limit))
+    if res:
+        return res
+    mp.dps = max(60, digits_for(1.0 / float(half)) + 20)
+    c0 = mpc(mpf(re), mpf(im))
+    h = mpf(half)
+    n_max = 3000
+    samples = []
+    for ring in (0.1, 0.2, 0.35, 0.5, 0.7, 0.9, 1.2, 1.5):
+        for k in range(24):
+            a = 2 * math.pi * (k + 0.5 * (ring * 10 % 2)) / 24
+            c = c0 + mpc(h * ring * math.cos(a), h * ring * math.sin(a))
+            z, n = mpc(0), 0
+            for n in range(1, n_max + 1):
+                z = z * z + c
+                if abs(z.real) + abs(z.imag) > 4:
+                    break
+            if n < n_max:                         # outside the set, so near some boundary
+                samples.append((ring, -n, c))
+            if time.time() - t0 > time_limit / 2:
+                break
+    samples.sort(key=lambda t: (t[0], t[1]))
+    for ring, _, c in samples:
+        if time.time() - t0 > time_limit:
+            break
+        d = mp.dps
+        res = find_target(mp.nstr(c.real, d), mp.nstr(c.imag, d), mpf(half) * 0.25, 320, 3000,
+                          time_limit=3.0)
+        if res:
+            mp.dps = 330
+            res["dist"] = float(abs(mpc(mpf(res["re"]), mpf(res["im"])) - mpc(mpf(re), mpf(im))))
+            if res["dist"] < 1.6 * float(half):    # still inside (or at the edge of) the view the user picked
+                return res
+            mp.dps = d
     return None
 
 
@@ -549,6 +736,7 @@ def cmd_explore(args):
     import queue
     import threading
     import tkinter as tk
+    from tkinter import messagebox, ttk
     from PIL import Image, ImageTk
     from mpmath import ctx_mp
 
@@ -559,13 +747,17 @@ def cmd_explore(args):
 
     root = tk.Tk()
     root.title("mandelzoom explorer")
-    root.geometry(f"{args.width}x{args.height}")
+    root.geometry(f"{args.width}x{args.height + 90}")
+    panel = ttk.Frame(root, padding=(10, 6))
+    panel.pack(side="bottom", fill="x")          # packed first so the canvas never squeezes it out
     canvas = tk.Canvas(root, highlightthickness=0, bg="black")
     canvas.pack(fill="both", expand=True)
     root.update_idletasks()
     sz = {"W": max(canvas.winfo_width(), 200), "H": max(canvas.winfo_height(), 120)}
     viewer = Viewer(sz["W"], sz["H"])
     item = canvas.create_image(0, 0, anchor="nw")
+    loading = canvas.create_text(sz["W"] // 2, sz["H"] // 2, text="Getting ready...",
+                                 fill="white", font=("Helvetica", 24))
     ref = {}
     results = queue.Queue()
     cv = threading.Condition()
@@ -581,11 +773,18 @@ def cmd_explore(args):
                 job, pending["job"] = pending["job"], None
             gen, re_s, im_s, zoom, iters, wi, hi = job
             Zr, Zi = reference_orbit(re_s, im_s, iters, digits_for(zoom), ctx)
-            for f in (4, 1):                       # quick coarse pass, then full detail
+            fine_s = 0.0
+            # quick coarse pass, full detail, then 2x supersampled (smooth edges) if it's cheap enough
+            for f in (4, 1, 0.5):
                 if pending["job"] is not None:     # a newer request arrived: drop this one
                     break
-                w, h = wi // f, hi // f
+                if f < 1 and fine_s > 0.4:         # supersampling costs 4x; skip it when it would lag
+                    break
+                w, h = int(wi / f), int(hi / f)
+                t = time.perf_counter()
                 mu = render_mu(w, h, BASE_SPAN / (h * zoom), Zr, Zi, iters, BAILOUT2)
+                if f == 1:
+                    fine_s = time.perf_counter() - t
                 results.put((gen, mu, f))
 
     threading.Thread(target=worker, daemon=True).start()
@@ -604,7 +803,8 @@ def cmd_explore(args):
         rgb = np.clip(colorize(mu, palette(), args.cycle, 0.0, hex_to_rgb(args.interior)), 0, 255).astype(np.uint8)
         im = Image.fromarray(rgb, "RGB")
         if im.size != (sz["W"], sz["H"]):
-            im = im.resize((sz["W"], sz["H"]), Image.BILINEAR)
+            # shrinking a supersampled image averages its pixels (smooth); growing one stays bilinear
+            im = im.resize((sz["W"], sz["H"]), Image.BOX if im.width > sz["W"] else Image.BILINEAR)
         return im
 
     def request(dur=0.35):
@@ -634,7 +834,7 @@ def cmd_explore(args):
         root.title("finding the nearest endless-spiral target...")
         root.update()
         re, im, half = view.report()
-        res = find_target(re, im, half, 320, 3000, time_limit=15)
+        res = snap_target(re, im, half, time_limit=20)
         view._prec()
         if res:
             re2, im2, end_zoom = res["re"], res["im"], 1e100
@@ -646,8 +846,10 @@ def cmd_explore(args):
             note = ("no endless-spiral target close enough, so this saves your exact view. Detail may "
                     f"thin out as the video goes deeper, so the end zoom is limited to {end_zoom:.0e}. "
                     "The presets (keys 1-4) never run out of detail")
-        write_location("location.txt", re2, im2, view.zoom, end_zoom)
-        print("\n--- saved location.txt ---")
+        loc_path = os.path.join(work_dir(), "location.txt")
+        write_location(loc_path, re2, im2, view.zoom, end_zoom)
+        say(f"Saved this spot to {loc_path}")
+        print(f"\n--- saved {loc_path} ---")
         print(note)
         print("Make the video with:")
         print("  python mandelzoom.py video --loc location.txt --ssaa 2 --out zoom.mp4")
@@ -663,8 +865,273 @@ def cmd_explore(args):
     am = tk.Menu(menubar, tearoff=0)
     am.add_command(label="Save this spot for the video   (v)", command=save_for_video)
     am.add_command(label="Reset view   (r)", command=lambda: (view.__init__(zoom=1.0), request(0.5)))
+    am.add_separator()
+    am.add_command(label="Open my videos folder", command=lambda: subprocess.run(["open", video_dir()]))
     menubar.add_cascade(label="Spot", menu=am)
     root.config(menu=menubar)
+
+    # ---- video panel (make a video without the command line) ------------------
+    DEPTHS = {"Deep": 1e20, "Deeper": 1e50, "Deepest": 1e100}
+    SPEEDS = {"Slow": 1.6, "Normal": 2.2, "Fast": 3.5}
+    QUALITY = {"Quick": (640, 360, 1), "Good": (1280, 720, 2), "Great (slow)": (1920, 1080, 2)}
+    style = ttk.Style()
+    style.configure("Big.TButton", font=("Helvetica", 16, "bold"), padding=(14, 6))
+    style.configure("Status.TLabel", font=("Helvetica", 14, "bold"))
+    pv = {"pal": tk.StringVar(value=names[st["pal"]]), "depth": tk.StringVar(value="Deep"),
+          "speed": tk.StringVar(value="Normal"), "quality": tk.StringVar(value="Good"),
+          "status": tk.StringVar(value="Zoom in on a spot you like (or pick a Preset), then press Make video."),
+          "length": tk.StringVar(), "progress": tk.DoubleVar(value=0.0)}
+    job = {"proc": None, "info": None, "out": None, "q": queue.Queue(), "tail": [],
+           "cancelled": False, "stopping": False, "note": ""}
+
+    badge = {"bg": None, "text": None}
+
+    def say(text):
+        pv["status"].set(text)
+        if job["proc"] is not None:
+            show_badge(text)
+
+    def show_badge(text):
+        """Progress note drawn on top of the picture, where the eyes are while a video renders."""
+        if badge["text"] is None:
+            badge["bg"] = canvas.create_rectangle(0, 0, 0, 0, fill="black", outline="white", width=2)
+            badge["text"] = canvas.create_text(24, 22, anchor="nw", fill="white",
+                                               font=("Helvetica", 18, "bold"))
+        canvas.itemconfig(badge["text"], text=text)
+        x0, y0, x1, y1 = canvas.bbox(badge["text"])
+        canvas.coords(badge["bg"], x0 - 12, y0 - 8, x1 + 12, y1 + 8)
+        canvas.tag_raise(badge["bg"])
+        canvas.tag_raise(badge["text"])
+
+    def hide_badge():
+        for k in ("bg", "text"):
+            if badge[k] is not None:
+                canvas.delete(badge[k])
+                badge[k] = None
+
+    def recolor():
+        if st["mu"] is not None:
+            viewer.base = to_image(st["mu"])
+            state["dirty"] = True
+
+    def video_seconds():
+        _, total = make_schedule(math.log(DEPTHS[pv["depth"].get()]),
+                                 math.log(SPEEDS[pv["speed"].get()]), 3.0, 6.0, 3.0)
+        return total
+
+    def update_length(*_):
+        s = video_seconds()
+        pv["length"].set(f"{s / 60:.0f} min video" if s >= 90 else f"{s:.0f} s video")
+
+    def on_choice(_e=None):
+        st["pal"] = names.index(pv["pal"].get())
+        recolor()
+        update_length()
+        canvas.focus_set()                      # so arrow keys pan again instead of changing the menu
+
+    row1 = ttk.Frame(panel)
+    row1.pack(fill="x")
+    for label, key, values, width in (("Colours", "pal", names, 7),
+                                      ("How deep", "depth", list(DEPTHS), 7),
+                                      ("Speed", "speed", list(SPEEDS), 6),
+                                      ("Quality", "quality", list(QUALITY), 11)):
+        ttk.Label(row1, text=label).pack(side="left", padx=(0, 4))
+        cb = ttk.Combobox(row1, textvariable=pv[key], values=values, state="readonly", width=width)
+        cb.pack(side="left", padx=(0, 10))
+        cb.bind("<<ComboboxSelected>>", on_choice)
+    make_btn = ttk.Button(row1, text="Make video", style="Big.TButton", width=13)
+    make_btn.pack(side="right")
+    ttk.Label(row1, textvariable=pv["length"]).pack(side="right", padx=10)
+
+    row2 = ttk.Frame(panel)
+    row2.pack(fill="x", pady=(6, 0))
+    right = ttk.Frame(row2)                     # packed before the status text so it always gets room
+    right.pack(side="right")
+    bar = ttk.Progressbar(right, variable=pv["progress"], maximum=100, length=260)
+    action_btn = ttk.Button(right, text="Cancel")
+    discard_btn = ttk.Button(right, text="Throw it away")
+    ttk.Label(row2, textvariable=pv["status"], style="Status.TLabel").pack(side="left", fill="x",
+                                                                            expand=True)
+
+    def show_action(text, command):
+        action_btn.config(text=text, command=command)
+        action_btn.pack(side="right", padx=(10, 0))
+
+    def time_left(sec):
+        if sec < 60:
+            return "less than a minute left"
+        if sec < 3600:
+            return f"about {sec / 60:.0f} min left"
+        return f"about {int(sec // 3600)} h {int(sec % 3600 // 60)} min left"
+
+    unfinished_dir = os.path.join(video_dir(), ".unfinished")
+
+    def unfinished_jobs():
+        """Videos whose render was interrupted (sleep, power cut, quit); each can be resumed."""
+        found = []
+        if os.path.isdir(unfinished_dir):
+            for d in sorted(os.listdir(unfinished_dir)):
+                try:
+                    with open(os.path.join(unfinished_dir, d, "job.json")) as fh:
+                        found.append(json.load(fh))
+                except (OSError, ValueError):
+                    pass
+        return found
+
+    def start_video():
+        if job["proc"] is not None:
+            return
+        if view.zoom < 20:          # no spot chosen yet: zoom into one of the ready-made spirals
+            pr = PRESETS[random.choice(sorted(PRESETS))]
+            re, im, loc_zoom, snap = pr["re"], pr["im"], 1e4, []
+            auto_note = f"No spot chosen, so this one zooms into the {pr['name']}."
+        else:
+            re, im, half = view.report()
+            loc_zoom, snap, auto_note = view.zoom, ["--snap", f"{half:.3e}"], ""
+        name = time.strftime("Mandelzoom %Y-%m-%d at %H.%M.%S")
+        parts = os.path.join(unfinished_dir, name)
+        os.makedirs(parts, exist_ok=True)
+        start_loc = os.path.join(parts, "start.txt")
+        write_location(start_loc, re, im, loc_zoom)
+        w, h, ssaa = QUALITY[pv["quality"].get()]
+        out = os.path.join(video_dir(), name + ".mp4")
+        vargs = [
+            "video", "--loc", start_loc, *snap, "--start-zoom", "1",
+            "--end-zoom", repr(DEPTHS[pv["depth"].get()]), "--speed", str(SPEEDS[pv["speed"].get()]),
+            "--width", str(w), "--height", str(h), "--ssaa", str(ssaa), "--palette", names[st["pal"]],
+            "--cycle", str(args.cycle), "--interior", args.interior,
+            "--iters-base", str(args.iters_base), "--iters-per-decade", str(args.iters_per_decade),
+            "--max-iters", str(args.max_iters), "--out", out, "--parts", parts, "--progress-lines"]
+        if args.colors and names[st["pal"]] == args.palette:
+            vargs += ["--colors", args.colors]
+        info = {"args": vargs, "out": out, "parts": parts, "note": auto_note}
+        with open(os.path.join(parts, "job.json"), "w") as fh:
+            json.dump(info, fh)
+        run_job(info, auto_note or "Starting...")
+
+    def run_job(info, first_status):
+        proc = subprocess.Popen(self_command() + info["args"], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, bufsize=1,
+                                env=dict(os.environ, PYTHONUNBUFFERED="1"))
+        try:    # keep the Mac awake (screen may still lock and turn off) until the render ends
+            subprocess.Popen(["/usr/bin/caffeinate", "-i", "-s", "-w", str(proc.pid)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+        job.update(proc=proc, info=info, out=info["out"], tail=[], cancelled=False, stopping=False,
+                   note=info.get("note", ""), q=queue.Queue())
+
+        def read(p=proc, q=job["q"]):
+            for line in p.stdout:
+                q.put(line.rstrip("\n"))
+            q.put(None)
+
+        threading.Thread(target=read, daemon=True).start()
+        make_btn.config(text="Making...")
+        make_btn.state(["disabled"])
+        pv["progress"].set(0.0)
+        bar.config(mode="indeterminate")        # keeps moving until the first frame is done
+        bar.start(12)
+        discard_btn.pack_forget()
+        bar.pack(side="left")
+        show_action("Cancel", cancel_video)
+        say(first_status)
+
+    def resume_video(info):
+        if job["proc"] is None:
+            run_job(info, "Picking up where it stopped...")
+
+    def discard_video(info):
+        shutil.rmtree(info["parts"], ignore_errors=True)
+        action_btn.pack_forget()
+        discard_btn.pack_forget()
+        if not offer_unfinished():
+            say("Thrown away.")
+
+    def offer_unfinished():
+        jobs = unfinished_jobs()
+        if not jobs:
+            return False
+        info = jobs[-1]
+        more = f" (and {len(jobs) - 1} more)" if len(jobs) > 1 else ""
+        say(f"You have an unfinished video{more}. Resume carries on where it stopped.")
+        show_action("Resume", lambda: resume_video(info))
+        discard_btn.config(command=lambda: discard_video(info))
+        discard_btn.pack(side="right", padx=(10, 0))
+        return True
+
+    def cancel_video():
+        if job["proc"] is not None:
+            job["cancelled"] = True
+            job["proc"].terminate()
+
+    def finish_video(rc):
+        info, out = job["info"], job["out"]
+        job["proc"] = None
+        hide_badge()
+        make_btn.config(text="Make video")
+        make_btn.state(["!disabled"])
+        bar.stop()
+        bar.pack_forget()
+        action_btn.pack_forget()
+        if rc != 0 and os.path.exists(out):     # a half-joined file; the chunks are kept
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+        if rc == 0:
+            say("Done! Your video is in Movies > Mandelzoom. " + job["note"])
+            show_action("Watch video", lambda: subprocess.run(["open", out]))
+        elif job["cancelled"]:
+            shutil.rmtree(info["parts"], ignore_errors=True)
+            say("Video cancelled.")
+        else:
+            lines = [l for l in job["tail"] if l.strip() and not l.startswith("@")]
+            print("video render stopped:", lines[-1] if lines else f"exit code {rc}")
+            say("The video got interrupted. Press Resume to carry on from where it stopped.")
+            show_action("Resume", lambda: resume_video(info))
+
+    def poll_video():
+        try:
+            while True:
+                line = job["q"].get_nowait()
+                if line is None:
+                    finish_video(job["proc"].wait())
+                    break
+                job["tail"] = (job["tail"] + [line])[-20:]
+                kind, _, rest = line.partition(" ")
+                if kind == "@status":
+                    say(rest)
+                elif kind == "@note":
+                    job["note"] = rest
+                elif kind == "@progress":
+                    i, n, eta = (float(v) for v in rest.split())
+                    if str(bar.cget("mode")) == "indeterminate":
+                        bar.stop()
+                        bar.config(mode="determinate")
+                    pct = 100.0 * i / n
+                    pv["progress"].set(pct)
+                    make_btn.config(text=f"Making... {pct:.0f}%")
+                    say(f"Making your video... {pct:.0f}%, {time_left(eta)}")
+        except queue.Empty:
+            pass
+        root.after(200, poll_video)
+
+    def quit_app():
+        if job["proc"] is not None:
+            if not messagebox.askyesno(
+                    "Mandelzoom", "A video is still being made.\n\nQuit anyway? You can resume it "
+                                  "the next time you open Mandelzoom.", icon="warning", parent=root):
+                return
+            job["stopping"] = True
+            job["proc"].terminate()
+            job["proc"].wait()
+        root.destroy()
+
+    make_btn.config(command=start_video)
+    root.protocol("WM_DELETE_WINDOW", quit_app)
+    root.createcommand("tk::mac::Quit", quit_app)   # Cmd-Q and Mandelzoom > Quit ask too
+    update_length()
 
     # ---- main loop -----------------------------------------------------------
     state = {"dirty": False, "fine": True}
@@ -677,7 +1144,8 @@ def cmd_explore(args):
                 if gen != st["gen"]:
                     continue
                 st["mu"] = mu
-                state["fine"] = (f == 1)
+                state["fine"] = (f <= 1)
+                canvas.delete(loading)
                 viewer.set_base(to_image(mu), view.zoom, view.cre, view.cim, now)
                 state["dirty"] = True
         except queue.Empty:
@@ -756,9 +1224,8 @@ def cmd_explore(args):
             view.zoom_by(1 / 1.6); request()
         elif k == "c":
             st["pal"] = (st["pal"] + 1) % len(names)
-            if st["mu"] is not None:
-                viewer.base = to_image(st["mu"])
-                state["dirty"] = True
+            pv["pal"].set(names[st["pal"]])
+            recolor()
         elif k == "i":
             st["iter_mult"] *= 1.5; request(0.0)
         elif k == "I":
@@ -771,7 +1238,7 @@ def cmd_explore(args):
                 st["fs"] = False
                 root.attributes("-fullscreen", False)
         elif k == "q":
-            root.destroy()
+            quit_app()
         elif k in ("1", "2", "3", "4") and int(k) in PRESETS:
             goto_preset(int(k))
         elif k == "v":
@@ -784,17 +1251,19 @@ def cmd_explore(args):
             print(f"python mandelzoom.py refine --re {re} --im {im} --radius {half:.1e}")
             print("2) or zoom straight at this exact spot:")
             print(f"python mandelzoom.py video --re {re} --im {im} --end-zoom 1e60 --out zoom.mp4")
-            with open("location.txt", "w") as fh:
+            loc_path = os.path.join(work_dir(), "location.txt")
+            with open(loc_path, "w") as fh:
                 fh.write(f"--re {re}\n--im {im}\nzoom {view.zoom:.6e}\n")
-            print("(also saved to location.txt)")
+            print(f"(also saved to {loc_path})")
         elif k == "s":
             n = iters_now()
             re, im, _ = view.report()
             Zr, Zi = reference_orbit(re, im, n, digits_for(view.zoom))
             mu = render_mu(1920, 1080, BASE_SPAN / (1080 * view.zoom), Zr, Zi, n, BAILOUT2)
             rgb = np.clip(colorize(mu, palette(), args.cycle, 0.0, hex_to_rgb(args.interior)), 0, 255).astype(np.uint8)
-            fn = f"explore_{int(time.time())}.png"
+            fn = os.path.join(work_dir(), f"explore_{int(time.time())}.png")
             save_png(rgb, fn)
+            say(f"Saved a picture: {fn}")
             print("saved", fn)
         elif k == "r":
             view.__init__(zoom=1.0); request(0.5)
@@ -834,6 +1303,9 @@ def cmd_explore(args):
           "c colours, i/I iterations, s save PNG, q quit")
     root.after(50, lambda: request(0.0))
     root.after(60, tick)
+    root.after(200, poll_video)
+    root.after(300, offer_unfinished)
+    canvas.focus_set()
     root.mainloop()
 
 
@@ -875,8 +1347,15 @@ def main():
     p.add_argument("--ease-out", type=float, default=6.0, help="seconds to slow to a stop")
     p.add_argument("--hold", type=float, default=3.0, help="seconds to hold on the final frame")
     p.add_argument("--fps", type=int, default=30)
-    p.add_argument("--crf", type=int, default=16)
+    p.add_argument("--crf", type=int, default=20, help="video quality: lower = better and bigger "
+                   "(16 is near-lossless and huge; 20 looks the same for fractals)")
     p.add_argument("--out", default="zoom.mp4")
+    p.add_argument("--snap", default=None, metavar="RADIUS",
+                   help="first snap the target to an endless-spiral point within RADIUS")
+    p.add_argument("--progress-lines", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--parts", default=None, metavar="DIR",
+                   help="render in 10-second chunks in DIR; re-running the same command resumes "
+                        "an interrupted render")
     p.set_defaults(fn=cmd_video)
 
     p = sub.add_parser("explore", help="interactive window: click to zoom, press p to print coordinates")
@@ -889,7 +1368,7 @@ def main():
     p.add_argument("--iters-base", type=int, default=400)
     p.add_argument("--iters-per-decade", type=int, default=100)
     p.add_argument("--max-iters", type=int, default=200000)
-    p.add_argument("--max-render-width", type=int, default=1000,
+    p.add_argument("--max-render-width", type=int, default=1600,
                    help="render at most this wide and scale up (keeps fullscreen fast)")
     p.set_defaults(fn=cmd_explore)
 
@@ -905,7 +1384,10 @@ def main():
     p.add_argument("--max-period", type=int, default=3000)
     p.set_defaults(fn=cmd_refine)
 
-    args = ap.parse_args()
+    argv = sys.argv[1:]
+    if not argv or argv[0].startswith("-psn"):     # double-clicked app: open the explorer
+        argv = ["explore"]
+    args = ap.parse_args(argv)
     args.fn(args)
 
 

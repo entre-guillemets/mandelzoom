@@ -4,3 +4,7 @@ __pycache__/
 *.png
 location.txt
 frames/
+.build-venv/
+build/
+dist/
+*.spec

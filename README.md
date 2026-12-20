@@ -2,7 +2,23 @@
 
 Make deep Mandelbrot zoom videos on your own computer. Pick a spot in an explorer, then render an MP4 that zooms into it.
 
-## Setup (once)
+## The app (no Terminal needed)
+
+`Mandelzoom.app` is a double-click version for Macs with an Apple chip (M1 or later). It has everything built in, so the Mac doesn't need Python, Homebrew or ffmpeg.
+
+**Installing it on another Mac:**
+
+1. Build it (see [Building the app](#building-the-app)), then zip it: `ditto -c -k --keepParent dist/Mandelzoom.app Mandelzoom.zip`.
+2. Copy `Mandelzoom.zip` to the other Mac (AirDrop, USB stick or a shared folder), double-click it to unzip, and drag `Mandelzoom` into Applications.
+3. The first time, macOS says it can't check the app, because it isn't signed with a paid Apple developer account. Click **Done**, then open **System Settings > Privacy & Security**, scroll down, click **Open Anyway** next to Mandelzoom and confirm with your password. After that it opens normally.
+
+**Using it:** explore with the mouse (see the controls below), then use the bar at the bottom: choose **Colours**, **How deep**, **Speed** and **Quality**, and press **Make video**. A progress bar shows how long is left, and the explorer keeps working while the video renders. Finished videos go to **Movies > Mandelzoom**; press **Watch video** to play one. *Quick* (640×360) takes a few minutes, *Good* (720p, smoothed) about an hour for a one-minute video, and *Great (slow)* (1080p, smoothed) several hours.
+
+The first launch takes a few extra seconds ("Getting ready...") while the renderer compiles.
+
+Long videos keep rendering when the screen is locked or turned off: the app keeps the Mac awake until the video is finished. If a render is interrupted anyway (closing a laptop lid, a power cut, quitting the app), the app offers **Resume** the next time it opens and carries on from the last finished 10-second chunk. **Throw it away** deletes the unfinished video instead.
+
+## Setup for the Python version (once)
 
 1. Install Python 3. Anaconda or the installer from [python.org](https://www.python.org) both work. If you use Homebrew's Python, also run `brew install python-tk`, which the explorer window needs.
 2. Install [ffmpeg](https://ffmpeg.org) (Mac: `brew install ffmpeg`). Without it, videos come out as a folder of PNG frames instead of an MP4.
@@ -41,6 +57,8 @@ python mandelzoom.py explore
 | `r` | reset |
 | `q` | quit |
 
+The bar at the bottom of the window makes a video from the current view without typing a command (see [The app](#the-app-no-terminal-needed)). It zooms from the whole set into the spot you're looking at and saves to `~/Movies/Mandelzoom`.
+
 ## Make a video
 
 From a spot saved with `v`:
@@ -64,6 +82,16 @@ python mandelzoom.py video --preset 3 --end-zoom 1e12 --speed 8 --width 640 --he
 Useful options: `--speed` (zoom multiplier per second), `--fps`, `--width`, `--height`, `--ssaa` (1-3, smoother but slower), `--palette`, `--cycle`, `--interior`, `--hold`. Run `python mandelzoom.py video -h` for all of them.
 
 High quality 1080p takes hours; 720p with `--ssaa 2` is a good middle ground.
+
+## Building the app
+
+On a Mac with an Apple chip, in this folder:
+
+```
+./build_app.sh
+```
+
+It needs a Python built for Apple chips. By default it uses Anaconda's (`~/anaconda3/bin/python3`); point it at another with `PYTHON=/path/to/python3 ./build_app.sh`. The script makes its own environment in `.build-venv`, renders the icon, and writes `dist/Mandelzoom.app` (about 225 MB). Rebuild after changing `mandelzoom.py`.
 
 ## Tips
 
