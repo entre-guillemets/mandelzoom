@@ -213,10 +213,46 @@ def work_dir():
     return video_dir() if FROZEN else os.getcwd()
 
 
+DEFAULT_VIDEO_DIR = os.path.join(os.path.expanduser("~"), "Movies", "Mandelzoom")
+APP_SUPPORT = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "Mandelzoom")
+SETTINGS = os.path.join(APP_SUPPORT, "settings.json")
+ICLOUD_DRIVE = os.path.join(os.path.expanduser("~"), "Library", "Mobile Documents", "com~apple~CloudDocs")
+
+
+def load_settings():
+    try:
+        with open(SETTINGS) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(**changes):
+    settings = load_settings()
+    settings.update(changes)
+    os.makedirs(APP_SUPPORT, exist_ok=True)
+    with open(SETTINGS, "w") as fh:
+        json.dump(settings, fh, indent=2)
+
+
 def video_dir():
-    d = os.path.join(os.path.expanduser("~"), "Movies", "Mandelzoom")
-    os.makedirs(d, exist_ok=True)
-    return d
+    """Where finished videos go: the folder chosen in the app (e.g. on iCloud Drive), else
+    ~/Movies/Mandelzoom. Falls back to the default if the chosen folder has gone away."""
+    chosen = load_settings().get("video_dir")
+    if chosen and os.path.isdir(chosen):
+        return chosen
+    os.makedirs(DEFAULT_VIDEO_DIR, exist_ok=True)
+    return DEFAULT_VIDEO_DIR
+
+
+def friendly_path(path):
+    """'iCloud Drive > Mandelzoom' / 'Movies > Mandelzoom' instead of a long path."""
+    home = os.path.expanduser("~")
+    for root, name in ((ICLOUD_DRIVE, "iCloud Drive"), (home, None)):
+        if path == root or path.startswith(root + os.sep):
+            parts = [p for p in os.path.relpath(path, root).split(os.sep) if p != "."]
+            return " > ".join(([name] if name else []) + parts) or "your home folder"
+    return path
 
 
 def self_command():
@@ -867,6 +903,7 @@ def cmd_explore(args):
     am.add_command(label="Reset view   (r)", command=lambda: (view.__init__(zoom=1.0), request(0.5)))
     am.add_separator()
     am.add_command(label="Open my videos folder", command=lambda: subprocess.run(["open", video_dir()]))
+    am.add_command(label="Choose where videos go...", command=lambda: choose_video_dir())
     menubar.add_cascade(label="Spot", menu=am)
     root.config(menu=menubar)
 
@@ -919,9 +956,31 @@ def cmd_explore(args):
                                  math.log(SPEEDS[pv["speed"].get()]), 3.0, 6.0, 3.0)
         return total
 
+    # Highest bitrates measured (Mbit/s, very detailed spots); smooth spots come out 5-6x smaller,
+    # so sizes shown are an upper limit.
+    MBPS = {"Quick": 12, "Good": 30, "Great (slow)": 60}
+
+    def video_bytes():
+        return video_seconds() * MBPS[pv["quality"].get()] * 1e6 / 8
+
+    def size_text(b):
+        return f"{b / 1e9:.1f} GB" if b >= 1e9 else f"{max(b / 1e6, 1):.0f} MB"
+
+    def space_needed():
+        """Disk space on this Mac while the video is made: the chunks, plus the joined video if it
+        lands on this Mac too (iCloud Drive files are stored here until uploaded)."""
+        b = video_bytes()
+        try:
+            same_disk = os.stat(APP_SUPPORT if os.path.isdir(APP_SUPPORT) else os.path.expanduser("~")
+                                ).st_dev == os.stat(video_dir()).st_dev
+        except OSError:
+            same_disk = True
+        return b * (2 if same_disk else 1) + 300e6         # plus a safety margin
+
     def update_length(*_):
         s = video_seconds()
-        pv["length"].set(f"{s / 60:.0f} min video" if s >= 90 else f"{s:.0f} s video")
+        length = f"{s / 60:.0f} min" if s >= 90 else f"{s:.0f} s"
+        pv["length"].set(f"{length}, up to {size_text(video_bytes())}")
 
     def on_choice(_e=None):
         st["pal"] = names.index(pv["pal"].get())
@@ -964,22 +1023,48 @@ def cmd_explore(args):
             return f"about {sec / 60:.0f} min left"
         return f"about {int(sec // 3600)} h {int(sec % 3600 // 60)} min left"
 
-    unfinished_dir = os.path.join(video_dir(), ".unfinished")
+    # Chunks of videos being made stay on this Mac even when videos go to iCloud Drive, so iCloud
+    # isn't busy uploading chunks that get deleted minutes later. (Older versions kept them in
+    # Movies/Mandelzoom/.unfinished, which is still checked.)
+    unfinished_dir = os.path.join(APP_SUPPORT, "Unfinished videos")
+    old_unfinished = os.path.join(DEFAULT_VIDEO_DIR, ".unfinished")
 
     def unfinished_jobs():
         """Videos whose render was interrupted (sleep, power cut, quit); each can be resumed."""
         found = []
-        if os.path.isdir(unfinished_dir):
-            for d in sorted(os.listdir(unfinished_dir)):
-                try:
-                    with open(os.path.join(unfinished_dir, d, "job.json")) as fh:
-                        found.append(json.load(fh))
-                except (OSError, ValueError):
-                    pass
+        for base in (old_unfinished, unfinished_dir):
+            if os.path.isdir(base):
+                for d in sorted(os.listdir(base)):
+                    try:
+                        with open(os.path.join(base, d, "job.json")) as fh:
+                            found.append(json.load(fh))
+                    except (OSError, ValueError):
+                        pass
         return found
+
+    def choose_video_dir():
+        from tkinter import filedialog
+        start = video_dir()
+        chosen = filedialog.askdirectory(parent=root, initialdir=start, mustexist=True,
+                                         title="Choose where Mandelzoom saves videos")
+        canvas.focus_set()
+        if not chosen:
+            return
+        chosen = os.path.abspath(chosen)
+        if not os.access(chosen, os.W_OK):
+            say(f"Can't save into {friendly_path(chosen)}. Pick another folder.")
+            return
+        save_settings(video_dir=chosen)
+        say(f"New videos will be saved in {friendly_path(chosen)}.")
 
     def start_video():
         if job["proc"] is not None:
+            return
+        free = shutil.disk_usage(os.path.expanduser("~")).free
+        need = space_needed()
+        if free < need:
+            say(f"Not enough free space: this needs up to {size_text(need)} while it's made, and the Mac "
+                f"has {size_text(free)} free. Try Quick, less deep, or faster.")
             return
         if view.zoom < 20:          # no spot chosen yet: zoom into one of the ready-made spirals
             pr = PRESETS[random.choice(sorted(PRESETS))]
@@ -1080,7 +1165,7 @@ def cmd_explore(args):
             except OSError:
                 pass
         if rc == 0:
-            say("Done! Your video is in Movies > Mandelzoom. " + job["note"])
+            say(f"Done! Your video is in {friendly_path(os.path.dirname(out))}. " + job["note"])
             show_action("Watch video", lambda: subprocess.run(["open", out]))
         elif job["cancelled"]:
             shutil.rmtree(info["parts"], ignore_errors=True)

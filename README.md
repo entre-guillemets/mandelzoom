@@ -16,6 +16,10 @@ Make deep Mandelbrot zoom videos on your own computer. Pick a spot in an explore
 
 The first launch takes a few extra seconds ("Getting ready...") while the renderer compiles.
 
+Next to **Make video** the panel shows the video's length and how big the file can get (detailed spots come out near that size, smooth ones much smaller). Making a video needs about twice that much free space on the Mac for a while, and **Make video** says so instead of starting if there isn't enough.
+
+**Saving to iCloud Drive (or anywhere else):** choose **Spot > Choose where videos go...** and pick a folder, for example one in iCloud Drive. The app remembers it. To free space on the Mac, turn on **Optimize Mac Storage** (System Settings > your name > iCloud > iCloud Drive); macOS then keeps uploaded videos in iCloud only and downloads them again when opened. Unfinished videos are always kept on the Mac until they're done.
+
 Long videos keep rendering when the screen is locked or turned off: the app keeps the Mac awake until the video is finished. If a render is interrupted anyway (closing a laptop lid, a power cut, quitting the app), the app offers **Resume** the next time it opens and carries on from the last finished 10-second chunk. **Throw it away** deletes the unfinished video instead.
 
 ## Setup for the Python version (once)
